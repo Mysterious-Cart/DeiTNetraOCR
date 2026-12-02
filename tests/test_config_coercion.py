@@ -46,3 +46,19 @@ def test_unknown_keys_are_ignored_with_warning():
 def test_invalid_types_raise(data):
     with pytest.raises(ValueError):
         Config.from_dict(data)
+
+def test_stage_curriculum_parses_from_config():
+    config = Config.from_dict({
+        "train": {
+            "optimizer": "adamw",
+            "stages": [
+                {"name": "a", "until_epoch": 2, "encoder": "frozen",
+                 "decoder": "frozen", "cross_attn": 3e-4},
+                {"name": "b", "until_epoch": 0, "encoder": 1e-5,
+                 "decoder": 3e-5, "cross_attn": 5e-5},
+            ],
+        }
+    })
+    assert config.train.optimizer == "adamw"
+    assert len(config.train.stages) == 2
+    assert config.train.stages[0]["cross_attn"] == 3e-4

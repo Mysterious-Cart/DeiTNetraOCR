@@ -8,6 +8,7 @@ from deitnetra.train.weights import (
     load_bilstm_weights,
     load_decoder_weights,
     load_encoder_weights,
+    seed_encoder_from_native,
 )
 
 
@@ -262,3 +263,110 @@ def test_encoder_seed_can_raise_layerscale_to_transfer_strength(tmp_path):
     # The decoder's LayerScale must not be touched by an encoder-only seed.
     dec_gammas = [m for m in full.decoder.modules() if isinstance(m, LayerScale)]
     assert all(torch.allclose(g.gamma, torch.full_like(g.gamma, 0.01)) for g in dec_gammas)
+
+
+def test_native_netra_checkpoint_seeds_encoder_and_leaves_decoder(tmp_path):
+    """A NetraOCR run is a drop-in encoder teacher: stem, pos emb and blocks copy 1:1."""
+    cfg = ModelConfig(vocab_size=50, d_model=32, nhead=4,
+                      num_encoder_layers=2, dim_feedforward=64,
+                      patch_size=8, layer_scale_init=0.01)
+    teacher = DeiTNetraOCR(cfg)
+    with torch.no_grad():
+        for p in teacher.parameters():
+            p.add_(torch.randn_like(p) * 0.01)
+    path = tmp_path / "netra_run.pth"
+    torch.save({"model_state_dict": teacher.state_dict()}, path)
+
+    student = DeiTNetraOCR(cfg)
+    decoder_before = {k: v.clone() for k, v in student.decoder.state_dict().items()}
+    msgs = []
+    n = load_encoder_weights(student, path, msgs.append)
+
+    src = teacher.state_dict()
+    dst = student.state_dict()
+    expected = [k for k in src if k.startswith(("encoder.", "patchify.", "pos."))]
+    assert n == len(expected)
+    for key in expected:
+        assert torch.equal(dst[key], src[key]), key
+    # Encoder-only: the decoder stays exactly as it was.
+    for key, value in student.decoder.state_dict().items():
+        assert torch.equal(value, decoder_before[key]), key
+    assert any("NetraOCR run" in m for m in msgs)
+    assert any("patch stem + pos emb included" in m for m in msgs)
+
+
+def test_native_seed_can_still_override_layer_scale(tmp_path):
+    from deitnetra.model.layerscale import LayerScale
+
+    cfg = ModelConfig(vocab_size=50, d_model=32, nhead=4,
+                      num_encoder_layers=2, dim_feedforward=64,
+                      patch_size=8, layer_scale_init=0.01)
+    teacher = DeiTNetraOCR(cfg)
+    with torch.no_grad():
+        for m in teacher.encoder.modules():
+            if isinstance(m, LayerScale):
+                m.gamma.fill_(0.37)
+    path = tmp_path / "netra_run.pth"
+    torch.save({"model_state_dict": teacher.state_dict()}, path)
+
+    student = DeiTNetraOCR(cfg)
+    load_encoder_weights(student, path, lambda s: None)
+    # Without an override the teacher's learned gammas survive.
+    gammas = [m for m in student.encoder.modules() if isinstance(m, LayerScale)]
+    assert all(torch.allclose(g.gamma, torch.full_like(g.gamma, 0.37)) for g in gammas)
+
+    overridden = DeiTNetraOCR(cfg)
+    load_encoder_weights(overridden, path, lambda s: None, layer_scale=0.1)
+    gammas = [m for m in overridden.encoder.modules() if isinstance(m, LayerScale)]
+    assert all(torch.allclose(g.gamma, torch.full_like(g.gamma, 0.1)) for g in gammas)
+
+
+def test_native_seed_rejects_an_incompatible_checkpoint(tmp_path):
+    path = tmp_path / "wrong.pth"
+    torch.save({"model_state_dict": {"encoder.nope": torch.zeros(1)}}, path)
+    student = DeiTNetraOCR(ModelConfig(vocab_size=50, d_model=32, nhead=4,
+                                       num_encoder_layers=1, dim_feedforward=64))
+    with pytest.raises(SystemExit) as exc:
+        seed_encoder_from_native(student, path, print)
+    assert "no encoder/patchify/pos tensors match" in str(exc.value)
+
+def test_native_checkpoint_seeds_decoder_one_to_one(tmp_path):
+    """A this-project checkpoint seeds the decoder 1:1 and leaves the encoder alone."""
+    cfg = ModelConfig(vocab_size=50, d_model=32, nhead=4,
+                      num_encoder_layers=1, num_decoder_layers=1,
+                      dim_feedforward=64, patch_size=8, layer_scale_init=0.01)
+    teacher = DeiTNetraOCR(cfg)
+    with torch.no_grad():
+        for p in teacher.parameters():
+            p.add_(torch.randn_like(p) * 0.01)
+    path = tmp_path / "netra_run.pth"
+    torch.save({"model_state_dict": teacher.state_dict()}, path)
+
+    student = DeiTNetraOCR(cfg)
+    encoder_before = {k: v.clone() for k, v in student.encoder.state_dict().items()}
+    msgs = []
+    n = load_decoder_weights(student, path, msgs.append)
+
+    src = teacher.state_dict()
+    dec_keys = [k for k in src if k.startswith("decoder.")]
+    assert n == len(dec_keys)
+    for key in dec_keys:
+        assert torch.equal(student.state_dict()[key], src[key]), key
+    for key, value in student.encoder.state_dict().items():
+        assert torch.equal(value, encoder_before[key]), key
+    assert any("decoder seeded from NetraOCR run" in m for m in msgs)
+
+
+def test_native_decoder_seed_rejects_a_partial_checkpoint(tmp_path):
+    cfg = ModelConfig(vocab_size=50, d_model=32, nhead=4,
+                      num_encoder_layers=1, num_decoder_layers=1,
+                      dim_feedforward=64)
+    full = DeiTNetraOCR(cfg).state_dict()
+    partial = {k: v for k, v in full.items() if k.startswith("decoder.")}
+    partial.pop("decoder.out_proj.weight")
+    path = tmp_path / "partial.pth"
+    torch.save({"model_state_dict": partial}, path)
+    student = DeiTNetraOCR(cfg)
+    with pytest.raises(SystemExit) as exc:
+        load_decoder_weights(student, path, print)
+    assert "incomplete decoder seed" in str(exc.value)

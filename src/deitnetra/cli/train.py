@@ -38,7 +38,14 @@ from ..train.control import (
 from ..train.evaluate import evaluate_teacher_forced, evaluate_greedy
 from ..train.loop import train_one_epoch
 from ..train.runlog import RunLogger
-from ..train.schedule import get_lr_schedule
+from ..train.schedule import (
+    get_lr_schedule,
+    group_lrs,
+    head_warmup_factor,
+    normalize_stages,
+    stage_for_epoch,
+    staged_group_lrs,
+)
 from ..train.weights import (
     load_bilstm_weights,
     load_decoder_weights,
@@ -96,6 +103,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--xattn-lr-scale", type=float, default=None,
                         help="cross-attention LR as a further multiple of the decoder LR "
                              "(default: config)")
+    parser.add_argument("--head-warmup-epochs", type=int, default=None,
+                        help="Ramp the decoder and cross-attention groups linearly over this "
+                             "many epochs while the rest of the model runs at full LR "
+                             "(default: config, 0 = no extra ramp)")
     parser.add_argument("--kd-weight", type=float, default=None,
                         help="Knowledge-distillation loss weight (default: config, 0 = off)")
     parser.add_argument("--kd-temp", type=float, default=None,
@@ -154,6 +165,8 @@ def _apply_cli_overrides(config: Config, args: argparse.Namespace) -> Config:
         config.train.decoder_lr_scale = args.decoder_lr_scale
     if args.xattn_lr_scale is not None:
         config.train.xattn_lr_scale = args.xattn_lr_scale
+    if args.head_warmup_epochs is not None:
+        config.train.head_warmup_epochs = args.head_warmup_epochs
     if args.kd_weight is not None:
         config.train.kd_weight = args.kd_weight
     if args.kd_temp is not None:
@@ -199,6 +212,30 @@ def _group_label(group_id: str) -> str:
         suffix = "cross-attn" if parts[3] == "cross_attn" else parts[3]
         return f"{parts[0]} L{int(parts[2]) + 1} {suffix}"
     return group_id.replace(".", " ")
+
+
+def _format_peak(value: float | None) -> str:
+    return "frozen" if value is None else f"{value:.1e}"
+
+
+_STAGE_GROUP_KEY = {"pixel": "encoder", "decoder": "decoder", "cross-attn": "cross_attn"}
+
+
+def _apply_stage_trainability(model, optimizer, stage: dict) -> list[str]:
+    """Set ``requires_grad`` for every optimizer group to match ``stage``.
+
+    Returns the group names that are frozen in this stage, for logging.
+    """
+    frozen: list[str] = []
+    for group in optimizer.param_groups:
+        name = group.get("name")
+        key = _STAGE_GROUP_KEY.get(name)
+        trainable = True if key is None else not stage["frozen"][key]
+        if not trainable:
+            frozen.append(str(name))
+        for param in group["params"]:
+            param.requires_grad_(trainable)
+    return frozen
 
 
 def _restart_argv() -> list[str]:
@@ -499,8 +536,9 @@ def main() -> int:
         decoder_params = []
         cross_attn_params = []
         for name, param in model.named_parameters():
-            if not param.requires_grad:
-                continue
+            # Freezing is decided per stage, so every tensor stays in an optimizer
+            # group even when it is frozen right now; a frozen tensor simply has no
+            # gradient and Adam leaves it alone until a later stage unfreezes it.
             if "decoder" in name:
                 if "multihead_attn" in name:
                     cross_attn_params.append(param)
@@ -510,15 +548,24 @@ def main() -> int:
                 pixel_params.append(param)
 
         param_groups = [
-            {"params": pixel_params, "lr": pixel_lr, "lr_scale": 1.0},
-            {"params": decoder_params, "lr": decoder_lr, "lr_scale": decoder_scale},
-            {"params": cross_attn_params, "lr": xattn_lr, "lr_scale": xattn_scale},
+            {"params": pixel_params, "lr": pixel_lr, "lr_scale": 1.0, "name": "pixel"},
+            {"params": decoder_params, "lr": decoder_lr, "lr_scale": decoder_scale,
+             "name": "decoder"},
+            {"params": cross_attn_params, "lr": xattn_lr, "lr_scale": xattn_scale,
+             "name": "cross-attn"},
         ]
         run_log.log("  lr groups: pixel %.1e (%d tensors) | decoder %.1e (%d) | cross-attn %.1e (%d)"
                     % (pixel_lr, len(pixel_params),
                        decoder_lr, len(decoder_params),
                        xattn_lr, len(cross_attn_params)))
-        optimizer = torch.optim.Adam(param_groups, weight_decay=config.train.weight_decay)
+        optimizer_cls = (
+            torch.optim.AdamW
+            if str(getattr(config.train, "optimizer", "adam")).lower() == "adamw"
+            else torch.optim.Adam
+        )
+        optimizer = optimizer_cls(param_groups, weight_decay=config.train.weight_decay)
+        if optimizer_cls is torch.optim.AdamW and config.train.weight_decay > 0.0:
+            run_log.log(f"  optimizer: AdamW, weight_decay={config.train.weight_decay:g}")
         # load_state_dict replaces param groups with the checkpoint's, including
         # their old lr/lr_scale; keep the values we just computed.
         intended_lrs = [
@@ -538,6 +585,11 @@ def main() -> int:
             )
             validate_resume_config(model, meta["config"])
             restore_optimizer_lrs(optimizer, intended_lrs)
+            # load_state_dict rebuilt the groups from the checkpoint, which drops
+            # the "name" labels used to target the head warmup ramp.
+            for name, group in zip(("pixel", "decoder", "cross-attn"),
+                                   optimizer.param_groups):
+                group.setdefault("name", name)
             start_epoch = int(meta["epoch"]) + 1
             best_cer = float(meta["best_cer"])
             global_step = int(meta["global_step"])
@@ -555,6 +607,22 @@ def main() -> int:
             run_log.log(f"Nothing to do: checkpoint epoch {start_epoch}, target {config.train.epochs}")
             run_log.event("status", state="completed", message="already complete")
             return 0
+
+        stages = normalize_stages(config.train.stages, config.train.epochs)
+        if stages:
+            run_log.log("  stage curriculum:")
+            for stage in stages:
+                run_log.log(
+                    "    %-8s epochs %d-%d | encoder %s | decoder %s | cross-attn %s"
+                    % (
+                        stage["name"],
+                        stage["start"] + 1,
+                        stage["end"],
+                        _format_peak(stage["peak"]["encoder"]),
+                        _format_peak(stage["peak"]["decoder"]),
+                        _format_peak(stage["peak"]["cross_attn"]),
+                    )
+                )
 
         run_log.log("Starting training...")
         relaunch_argv = _restart_argv()
@@ -576,13 +644,31 @@ def main() -> int:
             if hasattr(train_loader.batch_sampler, "set_epoch"):
                 train_loader.batch_sampler.set_epoch(epoch)
 
-            lr = lr_fn(epoch, config.train.epochs, base_lr,
-                       config.train.min_lr, config.train.warmup_epochs)
-            for group in optimizer.param_groups:
-                group["lr"] = lr * group.get("lr_scale", 1.0)
-            run_log.event("epoch_start", epoch=epoch,
-                          lr=[group["lr"] for group in optimizer.param_groups])
-            run_log.log(f"Epoch {epoch + 1}/{config.train.epochs}, lr={lr:.2e}")
+            if stages:
+                stage = stage_for_epoch(stages, epoch) or stages[-1]
+                frozen = _apply_stage_trainability(model, optimizer, stage)
+                lrs = staged_group_lrs(stage, epoch, optimizer.param_groups)
+                for group, group_lr in zip(optimizer.param_groups, lrs):
+                    group["lr"] = group_lr
+                run_log.event("epoch_start", epoch=epoch, lr=lrs, stage=stage["name"])
+                frozen_note = f", frozen={','.join(frozen)}" if frozen else ""
+                run_log.log(
+                    f"Epoch {epoch + 1}/{config.train.epochs}, stage={stage['name']} "
+                    f"lr=[{', '.join(f'{v:.1e}' for v in lrs)}]{frozen_note}"
+                )
+            else:
+                lr = lr_fn(epoch, config.train.epochs, base_lr,
+                           config.train.min_lr, config.train.warmup_epochs)
+                lrs = group_lrs(
+                    lr, optimizer.param_groups, epoch,
+                    head_warmup_epochs=config.train.head_warmup_epochs,
+                )
+                for group, group_lr in zip(optimizer.param_groups, lrs):
+                    group["lr"] = group_lr
+                run_log.event("epoch_start", epoch=epoch, lr=lrs)
+                warm = head_warmup_factor(epoch, config.train.head_warmup_epochs)
+                warm_note = (f" (head warmup {warm:.0%})" if warm < 1.0 else "")
+                run_log.log(f"Epoch {epoch + 1}/{config.train.epochs}, lr={lr:.2e}{warm_note}")
 
             epoch_started = time.time()
             start_time = time.time()

@@ -75,10 +75,19 @@ def load_encoder_weights(
     log,
     layer_scale: float | None = None,
 ) -> int:
-    """Seed DeiTNetraOCR's encoder from a pretrained DeiT-Small checkpoint.
+    """Seed DeiTNetraOCR's encoder from a pretrained checkpoint.
 
-    DeiT-Small (12L, d384, 6 heads, patch16) and DeiTNetraOCR's encoder (6L,
-    d384, 8 heads, patch8) share the two things that matter for a weight load:
+    Two formats are accepted, detected from the keys:
+
+    * **NetraOCR run** (``encoder.*`` / ``patchify.*`` / ``pos.*``) -- this
+      project's own checkpoints. The shapes already match, so
+      :func:`seed_encoder_from_native` copies everything as-is, including the
+      trained patch stem and positional embedding. This is the way to use a
+      NetraOCR-trained encoder as the teacher for a new run.
+    * **DeiT-Small** (``blocks.*`` / ``patch_embed.*``) -- an ImageNet/timm
+      checkpoint. DeiT-Small (12L, d384, 6 heads, patch16) and DeiTNetraOCR's
+      encoder (6L, d384, 8 heads, patch8) share the two things that matter for a
+      weight load:
 
     * Each attention block's in_proj is stored flat as ``(3*d, d) = (1152, 384)``
       regardless of head count, so q/k/v load cleanly into our 8-head module.
@@ -104,6 +113,11 @@ def load_encoder_weights(
     ``None`` leaves the configured initialisation alone.
     """
     state = _unwrap_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+
+    # Native NetraOCR checkpoints (this project's own runs) carry the encoder
+    # under its final names; hand them to the drop-in seeder.
+    if any(str(k).startswith(("encoder.", "patchify.")) for k in state):
+        return seed_encoder_from_native(model, path, log, layer_scale=layer_scale)
 
     def block_map(i: int) -> dict:
         p = f"encoder.layers.layers.{i}."
@@ -191,20 +205,149 @@ def load_encoder_weights(
     if "dist_token" in state:
         log("  distilled DeiT checkpoint: cls_token/dist_token/pos_embed/heads excluded")
 
-    if layer_scale is not None:
-        from ..model.layerscale import LayerScale
+    _apply_layer_scale(model, layer_scale, log)
+    return len(remap)
 
-        gammas = [
-            m for m in model.encoder.modules() if isinstance(m, LayerScale)
-        ]
-        if not gammas:
-            log(f"  layer_scale={layer_scale:g} requested but the encoder has no LayerScale")
-        else:
-            with torch.no_grad():
-                for g in gammas:
-                    g.gamma.fill_(float(layer_scale))
-            log(f"  encoder LayerScale gamma set to {layer_scale:g} "
-                f"({len(gammas)} blocks) so the seeded blocks run at transfer strength")
+
+def _apply_layer_scale(model: DeiTNetraOCR, layer_scale: float | None, log) -> None:
+    """Optionally overwrite the encoder's LayerScale gain after seeding."""
+    if layer_scale is None:
+        return
+    from ..model.layerscale import LayerScale
+
+    gammas = [m for m in model.encoder.modules() if isinstance(m, LayerScale)]
+    if not gammas:
+        log(f"  layer_scale={layer_scale:g} requested but the encoder has no LayerScale")
+        return
+    with torch.no_grad():
+        for g in gammas:
+            g.gamma.fill_(float(layer_scale))
+    log(f"  encoder LayerScale gamma set to {layer_scale:g} "
+        f"({len(gammas)} blocks)")
+
+
+def seed_encoder_from_native(
+    model: DeiTNetraOCR,
+    path: str | Path,
+    log,
+    layer_scale: float | None = None,
+) -> int:
+    """Seed the encoder, patch stem and positional embedding from a NetraOCR run.
+
+    Checkpoints written by this project (``deitnetra.cli.train`` or the Netra
+    warm-start runs) already use ``patchify.*`` / ``pos.*`` / ``encoder.*`` with
+    the same shapes as the model, so they are a drop-in seed: no folding or
+    cropping, every tensor is copied. That makes the NetraOCR-trained encoder the
+    teacher for the new run instead of an ImageNet (timm/DeiT) checkpoint.
+
+    Keys are matched by name *and* shape, accepting both the LayerScale-wrapped
+    spelling (``...layers.0.layer.self_attn...``) and the legacy unwrapped one,
+    so an older checkpoint still seeds fully. The decoder is deliberately left
+    alone: only the front-end and encoder transfer.
+    """
+    state = _unwrap_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+
+    own = model.state_dict()
+    # Both spellings: key -> the name this model actually stores the tensor under.
+    target: dict[str, str] = {}
+    for key in own:
+        target[key] = key
+        if ".layer." in key:
+            target.setdefault(key.replace(".layer.", "."), key)
+
+    prefixes = ("encoder.", "patchify.", "pos.")
+    remap: dict[str, torch.Tensor] = {}
+    skipped_shape = 0
+    for key, value in state.items():
+        if not key.startswith(prefixes):
+            continue
+        dest = target.get(key)
+        if dest is None:
+            continue
+        if tuple(own[dest].shape) != tuple(value.shape):
+            skipped_shape += 1
+            continue
+        remap[dest] = value
+
+    if not remap:
+        raise SystemExit(
+            f"{path}: no encoder/patchify/pos tensors match this model -- "
+            f"is it a NetraOCR checkpoint built with the same config?"
+        )
+
+    model.load_state_dict(remap, strict=False)
+    n_params = sum(v.numel() for v in remap.values())
+    total = sum(
+        v.numel() for k, v in own.items()
+        if k.startswith(("encoder.", "patchify.", "pos."))
+    )
+    log(f"  encoder seeded from NetraOCR run {Path(path).name}: {len(remap)} tensors, "
+        f"{n_params:,} params ({100 * n_params / total:.0f}% of encoder); "
+        f"patch stem + pos emb included"
+        + (f", {skipped_shape} tensors skipped (shape mismatch)" if skipped_shape else ""))
+    _apply_layer_scale(model, layer_scale, log)
+    return len(remap)
+
+
+def seed_decoder_from_native(model: DeiTNetraOCR, path: str | Path, log) -> int:
+    """Seed the decoder from a checkpoint this project wrote (``decoder.*`` keys).
+
+    The pretrained-decoder stage needs a decoder that has actually seen Khmer, not
+    a random one. Checkpoints from this project store the decoder under its final
+    names, so they copy 1:1 like :func:`seed_encoder_from_native`. The encoder is
+    deliberately left alone so the two seeds can come from the same file without
+    clobbering each other.
+
+    Every decoder tensor the model owns must be present (name *and* shape), or the
+    load aborts: a partially seeded decoder is worse than a random one because it
+    looks like a successful warm start.
+    """
+    state = _unwrap_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+
+    own = model.state_dict()
+    target: dict[str, str] = {}
+    for key in own:
+        target[key] = key
+        if ".layer." in key:
+            target.setdefault(key.replace(".layer.", "."), key)
+
+    remap: dict[str, torch.Tensor] = {}
+    missing: list[str] = []
+    for key, value in own.items():
+        if not key.startswith("decoder."):
+            continue
+        legacy = key.replace(".layer.", ".")
+        source = key if key in state else (legacy if legacy in state else None)
+        if source is None:
+            # Checkpoints from before the decoder LayerScale wrap have no gamma;
+            # keep the config initialisation instead of failing the whole seed.
+            if key.endswith(".gamma"):
+                continue
+            missing.append(key)
+            continue
+        tensor = state[source]
+        if tuple(tensor.shape) != tuple(value.shape):
+            # Positional tables are sized by max_decode_len; crop the longer one.
+            if (key.endswith("pos_emb") and tensor.dim() == 2
+                    and value.dim() == 2 and tensor.shape[1] == value.shape[1]
+                    and tensor.shape[0] >= value.shape[0]):
+                tensor = tensor[: value.shape[0]]
+            else:
+                missing.append(key)
+                continue
+        remap[key] = tensor
+
+    if missing:
+        raise SystemExit(
+            f"{path}: incomplete decoder seed -- {len(missing)} decoder tensors "
+            f"missing or mis-shaped: {missing[:5]}"
+        )
+
+    model.load_state_dict(remap, strict=False)
+    n_params = sum(v.numel() for v in remap.values())
+    total = sum(v.numel() for k, v in own.items() if k.startswith("decoder."))
+    log(f"  decoder seeded from NetraOCR run {Path(path).name}: {len(remap)} tensors, "
+        f"{n_params:,} params ({100 * n_params / total:.0f}% of decoder)")
     return len(remap)
 
 
@@ -215,8 +358,14 @@ def load_decoder_weights(model: DeiTNetraOCR, path: str | Path, log) -> int:
     tensors, 6,545,461 parameters on both sides, every shape identical. Unmatched or
     mis-shaped tensors abort rather than silently leaving a randomly initialised
     decoder in place.
+
+    A checkpoint written by this project (``decoder.*``) is handled by
+    :func:`seed_decoder_from_native` and copies 1:1.
     """
     state = _unwrap_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+
+    if any(str(key).startswith("decoder.") for key in state):
+        return seed_decoder_from_native(model, path, log)
 
     own = model.state_dict()
     # LayerScale wraps each layer, which renames every tensor under it

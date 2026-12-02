@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 
@@ -114,9 +114,12 @@ class TrainConfig:
     base_lr: float = 5e-4
     min_lr: float = 5e-5
     warmup_epochs: int = 1
+    head_warmup_epochs: int = 0  # extra linear ramp for decoder + cross-attn only
     scheduler: str = "cosine"  # "cosine", "linear", "constant"
     grad_clip_norm: float = 1.0
     weight_decay: float = 0.0
+    optimizer: str = "adam"  # "adam" or "adamw"
+    stages: list = field(default_factory=list)  # staged curriculum (see schedule.normalize_stages)
     decoder_lr_scale: float = 0.1
     xattn_lr_scale: float = 0.1
     kd_weight: float = 0.0
@@ -176,6 +179,7 @@ class Config:
             train,
             int_fields=(
                 "epochs", "batch_tokens", "max_batch_images", "warmup_epochs",
+                "head_warmup_epochs",
                 "seed", "diag_samples", "dashboard_port", "log_every",
             ),
             float_fields=(
