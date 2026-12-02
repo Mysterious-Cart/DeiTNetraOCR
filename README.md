@@ -263,7 +263,8 @@ The dashboard talks to the trainer through `<run_dir>/control.json`; the trainer
 polls it between steps, so nothing is changed live inside the model.
 
 - **Pause / Resume** — halts and continues the step loop in the same process.
-- **Stop** — saves `last.pth` and exits.
+- **Stop** — saves `last.pth` and exits. The dashboard keeps serving the stopped
+  run from a detached process instead of dying with the trainer.
 - **Restart (wipe & retrain)** — deletes everything in the run directory except
   `control.json`, then relaunches the same command detached **without
   `--resume`**, so training starts again at epoch 0 with the staged overrides.

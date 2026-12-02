@@ -410,3 +410,31 @@ def test_restart_argv_strips_resume(monkeypatch):
         ["train.py", "--config", "c.yaml", "--resume=last.pth", "--epochs", "20"],
     )
     assert "--resume=last.pth" not in _restart_argv()
+
+
+def test_clear_stop_resets_pending_stop(tmp_path):
+    control = ControlState(tmp_path, lr={"pixel": 1e-3, "decoder": 1e-4, "xattn": 1e-5})
+    control.request_stop(False)
+    assert control.read()["stop"] == "stop"
+    control.clear_stop()
+    assert control.read()["stop"] is None
+
+
+def test_spawn_standalone_dashboard_launches_module(tmp_path, monkeypatch):
+    import deitnetra.cli.train as train_mod
+
+    captured = {}
+
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(train_mod.subprocess, "Popen", FakePopen)
+    assert train_mod._spawn_standalone_dashboard(tmp_path, 8765) is True
+
+    cmd = captured["cmd"]
+    assert any("deitnetra.cli.dashboard" in str(part) for part in cmd)
+    assert "--run-dir" in cmd
+    assert str(tmp_path) in cmd
+    assert cmd[cmd.index("--port") + 1] == "8765"

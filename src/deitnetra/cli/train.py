@@ -253,6 +253,57 @@ def _relaunch(argv: list[str]) -> bool:
         return False
 
 
+def _spawn_standalone_dashboard(run_dir: Path, port: int) -> bool:
+    """Start a detached dashboard that outlives this trainer process.
+
+    The embedded dashboard runs inside the trainer, so it dies with it. Serving
+    a stopped or finished run from its own process keeps the page usable.
+    """
+    cmd = [
+        sys.executable,
+        "-c",
+        "from deitnetra.cli.dashboard import main; raise SystemExit(main())",
+        "--run-dir", str(run_dir),
+        "--port", str(int(port)),
+    ]
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(
+            cmd,
+            cwd=os.getcwd(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+        return True
+    except Exception as exc:  # pragma: no cover - host process table dependent
+        print(f"could not keep the dashboard running: {exc}", flush=True)
+        return False
+
+
+def _keep_dashboard_alive(dashboard, out_dir: Path, port: int, log) -> bool:
+    """Replace the in-process dashboard with a detached one.
+
+    Stops the embedded server first so the child can bind the same port, then
+    spawns the standalone launcher. Returns ``True`` when the child started.
+    """
+    if dashboard is None:
+        return False
+    try:
+        dashboard.stop()
+    except Exception:
+        pass
+    time.sleep(0.6)
+    if _spawn_standalone_dashboard(out_dir, port):
+        log(f"Dashboard kept alive at http://127.0.0.1:{port}/")
+        return True
+    return False
+
+
 def main() -> int:
     """Main training function."""
     args = parse_args()
@@ -695,10 +746,21 @@ def main() -> int:
                     return 0
                 run_log.log("relaunch failed, staying alive")
                 return 1
+            # A plain Stop should not take the dashboard down with it: hand the
+            # finished run to a standalone server before this process exits.
+            control.clear_stop()
+            if dashboard is not None:
+                port = int(dashboard.port)
+                _keep_dashboard_alive(dashboard, out_dir, port, run_log.log)
+                dashboard = None
             return 0
 
         run_log.log(f"Training complete. Best CER: {best_cer:.4f}")
         run_log.event("status", state="completed", best_cer=best_cer)
+        if dashboard is not None:
+            port = int(dashboard.port)
+            _keep_dashboard_alive(dashboard, out_dir, port, run_log.log)
+            dashboard = None
         return 0
     except Exception as exc:
         run_log.event("error", message=str(exc), traceback=traceback.format_exc())

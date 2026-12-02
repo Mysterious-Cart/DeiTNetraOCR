@@ -307,6 +307,12 @@ class ControlState:
         state["stop"] = "restart" if restart else "stop"
         return self.write(state)
 
+    def clear_stop(self) -> dict[str, Any]:
+        """Clear a pending stop so a surviving dashboard shows an idle run."""
+        state = self.read()
+        state["stop"] = None
+        return self.write(state)
+
     def mark_fresh_start(self) -> dict[str, Any]:
         """Flag the next process to wipe the run directory before training."""
         state = self.read()
