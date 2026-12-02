@@ -257,6 +257,25 @@ python -m deitnetra.cli.dashboard --run-dir artifacts/run
 `--no-diagnostics` skips attention/encoder capture; `--diag-samples N` controls
 how many dev lines are rendered per epoch.
 
+### Training controls
+
+The dashboard talks to the trainer through `<run_dir>/control.json`; the trainer
+polls it between steps, so nothing is changed live inside the model.
+
+- **Pause / Resume** — halts and continues the step loop in the same process.
+- **Stop** — saves `last.pth` and exits.
+- **Restart** — saves, relaunches the same command detached with `--resume auto`,
+  and exits. The new process starts from `last.pth`.
+- **Learning-rate sliders** (encoder/pixel, decoder, cross-attn) and **freeze
+  checkboxes** (per layer, plus encoder/decoder shortcuts) are **staged**: they
+  are written to `control.json` and only take effect on the next **Restart**,
+  where they are consumed once as one-shot `pending_restart` overrides before the
+  optimizer is built. Frozen groups are excluded from the optimizer.
+- **Reset staged** discards local edits.
+
+`control.json` is also readable/writable by hand, so CI can script pause/stop
+without a browser.
+
 Knowledge distillation is wired end to end: precompute the teacher's sparse
 top-K logits over the training manifest, then enable the KD term.
 

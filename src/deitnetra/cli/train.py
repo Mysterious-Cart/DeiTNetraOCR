@@ -188,10 +188,10 @@ def _group_label(group_id: str) -> str:
     """Human-friendly label for a control freeze group id."""
     parts = group_id.split(".")
     if len(parts) == 3 and parts[1] == "layers" and parts[2].isdigit():
-        return f"{parts[0]} L{int(parts[2])}"
+        return f"{parts[0]} L{int(parts[2]) + 1}"
     if len(parts) == 4 and parts[1] == "layers" and parts[2].isdigit():
         suffix = "cross-attn" if parts[3] == "cross_attn" else parts[3]
-        return f"{parts[0]} L{int(parts[2])} {suffix}"
+        return f"{parts[0]} L{int(parts[2]) + 1} {suffix}"
     return group_id.replace(".", " ")
 
 
