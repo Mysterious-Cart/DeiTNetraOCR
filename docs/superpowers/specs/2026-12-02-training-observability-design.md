@@ -109,7 +109,8 @@ UI panels: run status, epoch/step progress, loss and CER curves, LR groups,
 grad norm, throughput, gate metrics, encoder layer norm/cosine, log tail, and
 attention thumbnails linking to the PNGs. It reconnects automatically.
 
-`cli/dashboard.py` runs it standalone (`--run-dir`, `--host`, `--port`,
+`cli/dashboard.py` runs it standalone (`python -m deitnetra.cli.dashboard`,
+also installed as `deitnetra-dashboard`; flags `--run-dir`, `--host`, `--port`,
 `--open`). `cli/train.py` starts it in a daemon thread when `--dashboard`
 (default on), opens the browser unless `--no-open`, and stops it on exit.
 `--no-dashboard` keeps CI/headless runs clean.

@@ -251,7 +251,7 @@ python -m deitnetra.cli.train ... --resume auto
 # Disable it for CI/headless runs:
 python -m deitnetra.cli.train ... --no-dashboard
 # Or serve an existing run separately:
-deitnetra dashboard --run-dir artifacts/run
+python -m deitnetra.cli.dashboard --run-dir artifacts/run
 ```
 
 `--no-diagnostics` skips attention/encoder capture; `--diag-samples N` controls
