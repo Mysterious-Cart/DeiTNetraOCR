@@ -22,6 +22,7 @@ from ..model.collapse import collapse_report
 from ..model.layerscale import gamma_summary
 from ..train.checkpoint import (
     load_checkpoint,
+    restore_optimizer_lrs,
     resolve_resume_path,
     restore_rng_state,
     save_checkpoint,
@@ -32,6 +33,7 @@ from ..train.control import (
     TrainingStopped,
     apply_start_overrides,
     parameter_groups,
+    wipe_run_dir,
 )
 from ..train.evaluate import evaluate_teacher_forced, evaluate_greedy
 from ..train.loop import train_one_epoch
@@ -203,11 +205,25 @@ def _restart_argv() -> list[str]:
     imports), and the ``deitnetra-train`` console script is a native launcher.
     Running the module through ``-c`` works for both while keeping the
     interpreter and inherited environment.
+
+    ``--resume`` is stripped: a dashboard Restart is a fresh run, not a resume.
     """
+    rest: list[str] = []
+    skip_next = False
+    for arg in sys.argv[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--resume":
+            skip_next = True
+            continue
+        if str(arg).startswith("--resume="):
+            continue
+        rest.append(arg)
     return [
         "-c",
         "from deitnetra.cli.train import main; raise SystemExit(main())",
-        *sys.argv[1:],
+        *rest,
     ]
 
 
@@ -218,8 +234,6 @@ def _relaunch(argv: list[str]) -> bool:
     take the current process down - the caller keeps running instead.
     """
     cmd = [sys.executable, *argv]
-    if not any(arg == "--resume" or str(arg).startswith("--resume=") for arg in cmd[2:]):
-        cmd.extend(["--resume", "auto"])
     creationflags = 0
     if os.name == "nt":
         creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
@@ -245,6 +259,11 @@ def main() -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    # A dashboard Restart is destructive: wipe before the logger opens so the
+    # new run starts with a clean logs/events.jsonl and no checkpoints.
+    if ControlState(out_dir).consume_fresh_start():
+        wiped = wipe_run_dir(out_dir)
+        print(f"Fresh start: wiped {len(wiped)} entries from {out_dir}", flush=True)
     run_log = RunLogger(out_dir)
     dashboard = None
 
@@ -442,6 +461,12 @@ def main() -> int:
                        decoder_lr, len(decoder_params),
                        xattn_lr, len(cross_attn_params)))
         optimizer = torch.optim.Adam(param_groups, weight_decay=config.train.weight_decay)
+        # load_state_dict replaces param groups with the checkpoint's, including
+        # their old lr/lr_scale; keep the values we just computed.
+        intended_lrs = [
+            (float(group["lr"]), float(group.get("lr_scale", 1.0)))
+            for group in optimizer.param_groups
+        ]
         lr_fn = get_lr_schedule(config.train.scheduler)
 
         start_epoch = 0
@@ -454,6 +479,7 @@ def main() -> int:
                 strict=True, log=run_log.log,
             )
             validate_resume_config(model, meta["config"])
+            restore_optimizer_lrs(optimizer, intended_lrs)
             start_epoch = int(meta["epoch"]) + 1
             best_cer = float(meta["best_cer"])
             global_step = int(meta["global_step"])
@@ -637,20 +663,24 @@ def main() -> int:
 
         if stop_request is not None:
             run_log.log("Stopping on dashboard request")
-            stop_target = out_dir / "last.pth"
-            try:
-                save_checkpoint(
-                    stop_target, model, config, current_epoch, best_cer, optimizer,
-                    is_best=False, best_cer=best_cer, global_step=global_step,
-                )
-                run_log.event(
-                    "checkpoint", epoch=current_epoch, path=str(stop_target),
-                    is_best=False, best_cer=best_cer, reason="stop",
-                )
-            except Exception as exc:  # a failed stop-save must not block shutdown
-                run_log.event("error", message=str(exc), where="stop-checkpoint")
+            if not stop_request.restart:
+                stop_target = out_dir / "last.pth"
+                try:
+                    save_checkpoint(
+                        stop_target, model, config, current_epoch, best_cer, optimizer,
+                        is_best=False, best_cer=best_cer, global_step=global_step,
+                    )
+                    run_log.event(
+                        "checkpoint", epoch=current_epoch, path=str(stop_target),
+                        is_best=False, best_cer=best_cer, reason="stop",
+                    )
+                except Exception as exc:  # a failed stop-save must not block shutdown
+                    run_log.event("error", message=str(exc), where="stop-checkpoint")
             run_log.event("status", state="stopped", restart=bool(stop_request.restart))
             if stop_request.restart:
+                # Restart is destructive: the child wipes the run dir (see
+                # fresh_start) and starts at epoch 0, so don't bother saving.
+                run_log.log("Restart: wiping this run and starting from epoch 0")
                 # Stop the dashboard before spawning: on Windows a second
                 # listener on the same port shadows the first and the child
                 # would serve a dead UI.
@@ -662,9 +692,9 @@ def main() -> int:
                     dashboard = None
                 time.sleep(0.5)
                 if _relaunch(relaunch_argv):
-                    run_log.log("Restart launched in a detached process")
                     return 0
                 run_log.log("relaunch failed, staying alive")
+                return 1
             return 0
 
         run_log.log(f"Training complete. Best CER: {best_cer:.4f}")

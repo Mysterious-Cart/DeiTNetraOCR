@@ -361,3 +361,52 @@ def test_train_one_epoch_without_control_still_works(loss_stub):
         torch.device("cpu"),
         log_every=0,
     )
+
+def test_fresh_start_is_consumed_once(tmp_path):
+    control = ControlState(tmp_path, lr={"pixel": 1e-3, "decoder": 1e-4, "xattn": 1e-5})
+    assert control.consume_fresh_start() is False
+    control.mark_fresh_start()
+    assert control.read()["fresh_start"] is True
+    assert control.consume_fresh_start() is True
+    assert control.consume_fresh_start() is False
+    assert control.read()["fresh_start"] is False
+
+
+def test_wipe_run_dir_keeps_control_json(tmp_path):
+    from deitnetra.train.control import wipe_run_dir
+
+    (tmp_path / "control.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "last.pth").write_text("x", encoding="utf-8")
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "events.jsonl").write_text("event\n", encoding="utf-8")
+    attention = tmp_path / "attention" / "epoch_1"
+    attention.mkdir(parents=True)
+    (attention / "sample.png").write_text("png", encoding="utf-8")
+
+    removed = wipe_run_dir(tmp_path)
+
+    assert sorted(removed) == ["attention", "last.pth", "logs"]
+    assert (tmp_path / "control.json").exists()
+    assert not (tmp_path / "last.pth").exists()
+    assert not logs.exists()
+    assert not (tmp_path / "attention").exists()
+
+
+def test_restart_argv_strips_resume(monkeypatch):
+    from deitnetra.cli.train import _restart_argv
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["train.py", "--config", "c.yaml", "--resume", "auto", "--epochs", "20"],
+    )
+    argv = _restart_argv()
+    assert "--resume" not in argv
+    assert "auto" not in argv
+    assert argv[-2:] == ["--epochs", "20"]
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["train.py", "--config", "c.yaml", "--resume=last.pth", "--epochs", "20"],
+    )
+    assert "--resume=last.pth" not in _restart_argv()

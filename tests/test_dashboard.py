@@ -247,6 +247,7 @@ def test_control_restart_stages_pending_overrides(run_dir: Path) -> None:
         assert payload["stop"] == "restart"
         assert payload["pending_restart"]["lr"]["pixel"] == 2e-4
         assert payload["pending_restart"]["freeze"] == ["encoder.other"]
+        assert payload["fresh_start"] is True
     finally:
         server.stop()
 

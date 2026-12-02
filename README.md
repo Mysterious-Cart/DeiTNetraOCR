@@ -264,8 +264,11 @@ polls it between steps, so nothing is changed live inside the model.
 
 - **Pause / Resume** — halts and continues the step loop in the same process.
 - **Stop** — saves `last.pth` and exits.
-- **Restart** — saves, relaunches the same command detached with `--resume auto`,
-  and exits. The new process starts from `last.pth`.
+- **Restart (wipe & retrain)** — deletes everything in the run directory except
+  `control.json`, then relaunches the same command detached **without
+  `--resume`**, so training starts again at epoch 0 with the staged overrides.
+  This is destructive by design: LR/freeze experiments always compare fresh
+  models, never a partially trained one.
 - **Learning-rate sliders** (encoder/pixel, decoder, cross-attn) and **freeze
   checkboxes** (per layer, plus encoder/decoder shortcuts) are **staged**: they
   are written to `control.json` and only take effect on the next **Restart**,

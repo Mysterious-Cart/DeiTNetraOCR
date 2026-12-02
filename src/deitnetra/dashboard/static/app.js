@@ -24,6 +24,7 @@
   const LR_SLIDER_MAX = -2;
   const CONTROL_POLL_MS = 3000;
   const CONTROL_DEBOUNCE_MS = 300;
+  const MAX_ATTENTION_IMAGES = 10;
 
   const state = {
     events: [],
@@ -693,7 +694,15 @@
   function syncAttention() {
     const grid = $('attention-grid');
     if (!grid) return;
-    const rels = Array.from(state.images.keys()).sort();
+    const all = Array.from(state.images.keys()).sort();
+    const rels = all.slice(-MAX_ATTENTION_IMAGES);
+    // Forget thumbs that fell out of the latest window.
+    state.thumbNodes.forEach((node, rel) => {
+      if (!rels.includes(rel)) {
+        node.remove();
+        state.thumbNodes.delete(rel);
+      }
+    });
     const empty = grid.querySelector('.empty');
     if (!rels.length) {
       if (!empty) {
@@ -730,7 +739,11 @@
     });
 
     const count = $('attention-count');
-    if (count) count.textContent = `${rels.length} image${rels.length === 1 ? '' : 's'}`;
+    if (count) {
+      count.textContent = all.length > rels.length
+        ? `latest ${rels.length} of ${all.length} images`
+        : `${rels.length} image${rels.length === 1 ? '' : 's'}`;
+    }
   }
 
   // ---------------------------------------------------------------- log tail
@@ -1284,7 +1297,7 @@
       restart.addEventListener('click', () => {
         controlAction(
           'restart',
-          'Restart training with the staged LR/freeze changes? The run stops and relaunches from last.pth.'
+          'Restart from scratch with the staged LR/freeze changes?\n\nThis WIPES the run directory (checkpoints, logs, attention images) and trains from epoch 0.'
         );
       });
     }

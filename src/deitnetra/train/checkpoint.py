@@ -122,6 +122,23 @@ def validate_resume_config(model: Any, saved_config: dict[str, Any]) -> None:
         raise ValueError(f"resume config mismatch ({details})")
 
 
+def restore_optimizer_lrs(
+    optimizer: torch.optim.Optimizer,
+    specs: list[tuple[float, float]],
+) -> None:
+    """Re-apply ``(lr, lr_scale)`` after ``load_state_dict`` overwrote them.
+
+    ``Optimizer.load_state_dict`` replaces every param group with the saved
+    one, including its old ``lr`` and custom keys such as ``lr_scale``. That
+    silently discards LR overrides (dashboard staged LRs, CLI flags, config
+    changes) when resuming. Re-applying the intended values keeps the restored
+    Adam moments while honouring the new learning rates.
+    """
+    for group, (lr_value, lr_scale) in zip(optimizer.param_groups, specs):
+        group["lr"] = float(lr_value)
+        group["lr_scale"] = float(lr_scale)
+
+
 def save_checkpoint(
     path: str | Path,
     model: torch.nn.Module,

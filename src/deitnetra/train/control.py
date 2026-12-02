@@ -10,10 +10,15 @@ State file shape::
     {"seq": 0, "paused": false, "stop": null,
      "staged": {"lr": {"pixel": 5e-4, "decoder": 5e-5, "xattn": 5e-6},
                 "freeze": []},
-     "pending_restart": null, "updated": "2026-..."}
+     "pending_restart": null, "fresh_start": false, "updated": "2026-..."}
 
 Writes are atomic (``tmp`` + :func:`os.replace`) and reads tolerate a missing,
 partial or corrupt file by falling back to defaults.
+
+A dashboard **Restart** is destructive: it sets ``fresh_start`` so the
+relaunched process deletes everything in the run directory except
+``control.json`` before training, then starts from epoch 0 with the staged
+learning rates / frozen groups.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import threading
 import time
 from datetime import datetime, timezone
@@ -54,6 +60,7 @@ def _default_state(lr: dict[str, float]) -> dict[str, Any]:
         "stop": None,
         "staged": {"lr": dict(lr), "freeze": []},
         "pending_restart": None,
+        "fresh_start": False,
         "updated": _utc_now(),
     }
 
@@ -107,6 +114,10 @@ def _normalize(raw: Any, lr: dict[str, float]) -> dict[str, Any]:
             "lr": _clean_lr(pending.get("lr"), state["staged"]["lr"]),
             "freeze": _clean_freeze(pending.get("freeze")),
         }
+
+    fresh = raw.get("fresh_start")
+    if isinstance(fresh, bool):
+        state["fresh_start"] = fresh
 
     updated = raw.get("updated")
     if isinstance(updated, str) and updated:
@@ -296,6 +307,22 @@ class ControlState:
         state["stop"] = "restart" if restart else "stop"
         return self.write(state)
 
+    def mark_fresh_start(self) -> dict[str, Any]:
+        """Flag the next process to wipe the run directory before training."""
+        state = self.read()
+        state["fresh_start"] = True
+        return self.write(state)
+
+    def consume_fresh_start(self) -> bool:
+        """Return and clear the fresh-start flag so it fires exactly once."""
+        with self._lock:
+            state = self.read()
+            if not state.get("fresh_start"):
+                return False
+            state["fresh_start"] = False
+            self.write(state)
+            return True
+
     def set_staged(
         self,
         lr: dict[str, float] | None = None,
@@ -379,3 +406,22 @@ class ControlState:
                 log("Paused on dashboard request; waiting for resume...")
                 announced = True
             time.sleep(delay)
+
+def wipe_run_dir(run_dir: str | Path, keep: tuple[str, ...] = ("control.json",)) -> list[str]:
+    """Delete a run directory's contents, keeping ``keep`` entries."""
+    root = Path(run_dir)
+    removed: list[str] = []
+    if not root.is_dir():
+        return removed
+    for child in root.iterdir():
+        if child.name in keep:
+            continue
+        try:
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        except OSError:
+            continue
+        removed.append(child.name)
+    return removed

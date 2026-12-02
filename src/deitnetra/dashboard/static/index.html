@@ -52,7 +52,7 @@
       <div class="control-buttons">
         <button class="btn" id="btn-pause" type="button">Pause</button>
         <button class="btn warn" id="btn-stop" type="button">Stop</button>
-        <button class="btn warn" id="btn-restart" type="button">Restart</button>
+        <button class="btn warn" id="btn-restart" type="button">Restart (wipe &amp; retrain)</button>
         <button class="btn" id="btn-reset" type="button">Reset staged</button>
       </div>
       <div class="control-grid">
@@ -69,6 +69,7 @@
       </div>
       <p class="control-hint muted">
         Staged changes apply on Restart. Sliders and freezes never touch the live model.
+        Restart deletes this run's checkpoints, logs and images, then trains from epoch 0.
       </p>
     </section>
 

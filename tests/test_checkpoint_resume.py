@@ -156,3 +156,20 @@ def test_load_checkpoint_on_device_then_restore(tmp_path):
     meta = load_checkpoint(path, _model(), device=device, strict=True)
     restore_rng_state(meta["rng_state"])
     assert torch.equal(expected, torch.rand(1))
+
+def test_load_state_dict_overwrites_lr_and_restore_fixes_it():
+    from deitnetra.train.checkpoint import restore_optimizer_lrs
+
+    model = _model()
+    params = list(model.parameters())
+    saved = torch.optim.Adam([{"params": params, "lr": 1e-3, "lr_scale": 0.1}])
+    restored = torch.optim.Adam([{"params": params, "lr": 5e-4, "lr_scale": 0.3}])
+    restored.load_state_dict(saved.state_dict())
+
+    # The bug: the checkpoint's LR wins silently on resume.
+    assert restored.param_groups[0]["lr"] == pytest.approx(1e-3)
+    assert restored.param_groups[0]["lr_scale"] == pytest.approx(0.1)
+
+    restore_optimizer_lrs(restored, [(5e-4, 0.3)])
+    assert restored.param_groups[0]["lr"] == pytest.approx(5e-4)
+    assert restored.param_groups[0]["lr_scale"] == pytest.approx(0.3)

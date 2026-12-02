@@ -457,9 +457,10 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if action == "stop":
             return control.request_stop(False)
         if action == "restart":
-            # Copy staged LR/freeze into the one-shot pending_restart slot so
-            # the relaunched process picks them up exactly once.
+            # Copy staged LR/freeze into the one-shot pending_restart slot and
+            # flag the relaunched process to wipe the run and start at epoch 0.
             control.stage_for_restart()
+            control.mark_fresh_start()
             return control.request_stop(True)
 
         lr = payload.get("lr")
