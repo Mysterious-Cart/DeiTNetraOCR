@@ -18,6 +18,12 @@
   const LR_NAMES = ['pixel', 'decoder', 'cross-attn'];
   const GATE_RE = /cos|entropy|gamma|gate|token/i;
   const GATE_SOURCES = ['gate', 'gate_metrics', 'gate_stats'];
+  const LR_CONTROL_KEYS = ['pixel', 'decoder', 'xattn'];
+  const LR_CONTROL_LABELS = { pixel: 'pixel', decoder: 'decoder', xattn: 'cross-attn' };
+  const LR_SLIDER_MIN = -7;
+  const LR_SLIDER_MAX = -2;
+  const CONTROL_POLL_MS = 3000;
+  const CONTROL_DEBOUNCE_MS = 300;
 
   const state = {
     events: [],
@@ -28,6 +34,22 @@
     streamOpen: false,
     lastEventTs: null,
     source: null,
+  };
+
+  const control = {
+    snapshot: null,
+    schema: null,
+    schemaSignature: null,
+    schemaLr: null,
+    dirty: false,
+    editSeq: 0,
+    lr: { pixel: 5e-4, decoder: 5e-5, xattn: 5e-6 },
+    freeze: new Set(),
+    lrInputs: {},
+    lrReadouts: {},
+    freezeInputs: new Map(),
+    shortcuts: {},
+    debounce: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -867,6 +889,9 @@
 
     syncAttention();
     syncLog();
+    syncControlSchema();
+    updateControlButtons();
+    updateControlStatus();
 
     const updated = $('updated');
     if (updated) {
@@ -876,6 +901,409 @@
         updated.textContent = state.streamOpen ? 'stream connected' : 'no events yet';
       }
     }
+  }
+
+  // ------------------------------------------------------------ controls
+
+  function lrFromSlider(value) {
+    return Math.pow(10, Number(value));
+  }
+
+  function sliderFromLr(lr) {
+    const value = Number(lr);
+    const exponent = Math.log10(Number.isFinite(value) && value > 0 ? value : 1e-7);
+    return Math.min(LR_SLIDER_MAX, Math.max(LR_SLIDER_MIN, exponent));
+  }
+
+  function fmtSci(value) {
+    return Number.isFinite(value) ? value.toExponential(2) : '—';
+  }
+
+  function groupFamily(groupId) {
+    const id = String(groupId || '');
+    if (id.startsWith('encoder')) return 'encoder';
+    if (id.startsWith('decoder')) return 'decoder';
+    return 'other';
+  }
+
+  function buildLrControls() {
+    const host = $('lr-controls');
+    if (!host || host.dataset.ready === '1') return;
+    host.dataset.ready = '1';
+    host.textContent = '';
+    LR_CONTROL_KEYS.forEach((key) => {
+      const row = document.createElement('div');
+      row.className = 'lr-row';
+
+      const label = document.createElement('label');
+      label.textContent = LR_CONTROL_LABELS[key];
+      label.htmlFor = 'lr-slider-' + key;
+
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.id = 'lr-slider-' + key;
+      input.min = String(LR_SLIDER_MIN);
+      input.max = String(LR_SLIDER_MAX);
+      input.step = '0.01';
+      input.value = String(sliderFromLr(control.lr[key]));
+
+      const output = document.createElement('output');
+      output.textContent = fmtSci(control.lr[key]);
+
+      input.addEventListener('input', () => {
+        const value = lrFromSlider(input.value);
+        control.lr[key] = value;
+        output.textContent = fmtSci(value);
+        markControlDirty();
+        scheduleStagedPost();
+      });
+      input.addEventListener('change', () => {
+        const value = lrFromSlider(input.value);
+        control.lr[key] = value;
+        output.textContent = fmtSci(value);
+        markControlDirty();
+        flushStaged();
+      });
+
+      control.lrInputs[key] = input;
+      control.lrReadouts[key] = output;
+      row.append(label, input, output);
+      host.appendChild(row);
+    });
+  }
+
+  function syncShortcuts() {
+    Object.entries(control.shortcuts).forEach(([family, box]) => {
+      if (!box) return;
+      let total = 0;
+      let checked = 0;
+      control.freezeInputs.forEach((input, id) => {
+        if (groupFamily(id) !== family) return;
+        total += 1;
+        if (input.checked) checked += 1;
+      });
+      box.checked = total > 0 && checked === total;
+      box.indeterminate = checked > 0 && checked < total;
+    });
+  }
+
+  function buildFreezeControls(groups) {
+    const host = $('freeze-controls');
+    if (!host) return;
+    host.textContent = '';
+    host.classList.remove('empty');
+    control.freezeInputs.clear();
+    control.shortcuts = {};
+
+    const families = [
+      ['encoder', 'Encoder'],
+      ['decoder', 'Decoder'],
+      ['other', 'Other'],
+    ];
+    families.forEach(([family, title]) => {
+      const items = groups.filter(
+        (group) => group && typeof group === 'object' && groupFamily(group.id) === family
+      );
+      if (!items.length) return;
+
+      const row = document.createElement('div');
+      row.className = 'freeze-row';
+      const heading = document.createElement('div');
+      heading.className = 'freeze-family';
+      heading.textContent = title;
+      row.appendChild(heading);
+
+      const list = document.createElement('div');
+      list.className = 'freeze-items';
+      items.forEach((group) => {
+        const id = String(group.id);
+        if (control.freezeInputs.has(id)) return;
+        const label = document.createElement('label');
+        label.className = 'freeze-item';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.value = id;
+        box.checked = control.freeze.has(id);
+        box.addEventListener('change', () => {
+          if (box.checked) control.freeze.add(id);
+          else control.freeze.delete(id);
+          syncShortcuts();
+          markControlDirty();
+          flushStaged();
+        });
+        const text = document.createElement('span');
+        text.textContent = String(group.label || id);
+        const count = num(group.params);
+        if (count !== null) text.title = `${id} · ${Math.round(count).toLocaleString()} params`;
+        label.append(box, text);
+        list.appendChild(label);
+        control.freezeInputs.set(id, box);
+      });
+      row.appendChild(list);
+      host.appendChild(row);
+    });
+
+    const shortcuts = document.createElement('div');
+    shortcuts.className = 'freeze-shortcuts';
+    [['encoder', 'Freeze all encoder'], ['decoder', 'Freeze all decoder']].forEach(
+      ([family, text]) => {
+        const label = document.createElement('label');
+        label.className = 'freeze-item';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.addEventListener('change', () => {
+          control.freezeInputs.forEach((input, id) => {
+            if (groupFamily(id) !== family) return;
+            input.checked = box.checked;
+            if (box.checked) control.freeze.add(id);
+            else control.freeze.delete(id);
+          });
+          syncShortcuts();
+          markControlDirty();
+          flushStaged();
+        });
+        control.shortcuts[family] = box;
+        const span = document.createElement('span');
+        span.textContent = text;
+        label.append(box, span);
+        shortcuts.appendChild(label);
+      }
+    );
+    host.appendChild(shortcuts);
+    syncShortcuts();
+  }
+
+  function syncControlSchema() {
+    if (control.schema) return;
+    for (let index = state.events.length - 1; index >= 0; index -= 1) {
+      const event = state.events[index];
+      if (!event || event.event !== 'control_schema') continue;
+      const groups = Array.isArray(event.groups) ? event.groups : [];
+      if (!groups.length) return;
+      control.schema = groups;
+      control.schemaSignature = JSON.stringify(groups);
+      if (event.lr && typeof event.lr === 'object') control.schemaLr = event.lr;
+      buildFreezeControls(groups);
+      if (control.snapshot) applyControlSnapshot(control.snapshot, !control.dirty);
+      return;
+    }
+  }
+
+  function updateControlButtons() {
+    const pause = $('btn-pause');
+    if (!pause) return;
+    const paused = Boolean(control.snapshot && control.snapshot.paused);
+    pause.textContent = paused ? 'Resume' : 'Pause';
+    pause.dataset.paused = paused ? '1' : '0';
+  }
+
+  function latestControlEvent() {
+    const start = Math.max(0, state.events.length - 500);
+    for (let index = state.events.length - 1; index >= start; index -= 1) {
+      const event = state.events[index];
+      if (event && event.event === 'control' && event.action) return event;
+    }
+    return null;
+  }
+
+  function updateControlStatus() {
+    const status = $('control-status');
+    const dirtyBadge = $('control-dirty');
+    if (dirtyBadge) dirtyBadge.hidden = !control.dirty;
+    if (!status) return;
+    const snapshot = control.snapshot;
+    if (!snapshot) {
+      status.textContent = 'connecting…';
+      return;
+    }
+    let line = 'running';
+    if (snapshot.stop) {
+      line = snapshot.stop === 'restart' ? 'stopping · restart pending' : 'stopping';
+    } else if (snapshot.paused) {
+      line = 'paused';
+    }
+    const bits = [line, `seq ${snapshot.seq != null ? snapshot.seq : 0}`];
+    const event = latestControlEvent();
+    if (event && (event.action === 'paused' || event.action === 'resumed')) {
+      bits.push(`last ${event.action}${event.step != null ? ` @ step ${event.step}` : ''}`);
+    }
+    if (control.dirty) bits.push('staged');
+    status.textContent = bits.join(' · ');
+  }
+
+  function stagedLrFromSnapshot(snapshot) {
+    const staged = snapshot && snapshot.staged && typeof snapshot.staged === 'object'
+      ? snapshot.staged
+      : {};
+    const lr = staged.lr && typeof staged.lr === 'object' ? staged.lr : {};
+    const useSchema = Number(snapshot && snapshot.seq) === 0 ? control.schemaLr : null;
+    const out = {};
+    LR_CONTROL_KEYS.forEach((key) => {
+      const source = useSchema && useSchema[key] != null ? useSchema[key] : lr[key];
+      const value = Number(source);
+      if (Number.isFinite(value) && value > 0) out[key] = value;
+    });
+    return out;
+  }
+
+  function applyControlSnapshot(snapshot, force) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    control.snapshot = snapshot;
+    if (force || !control.dirty) {
+      const lr = stagedLrFromSnapshot(snapshot);
+      LR_CONTROL_KEYS.forEach((key) => {
+        if (!(key in lr)) return;
+        control.lr[key] = lr[key];
+        const input = control.lrInputs[key];
+        if (input) input.value = String(sliderFromLr(lr[key]));
+        const output = control.lrReadouts[key];
+        if (output) output.textContent = fmtSci(lr[key]);
+      });
+      const staged = snapshot.staged && typeof snapshot.staged === 'object'
+        ? snapshot.staged
+        : {};
+      const freeze = Array.isArray(staged.freeze) ? staged.freeze : [];
+      control.freeze = new Set(freeze.map(String));
+      control.freezeInputs.forEach((input, id) => {
+        input.checked = control.freeze.has(id);
+      });
+      syncShortcuts();
+      control.dirty = false;
+    }
+    updateControlButtons();
+    updateControlStatus();
+  }
+
+  async function fetchControl() {
+    try {
+      const response = await fetch('/api/control', { cache: 'no-store' });
+      if (!response.ok) return null;
+      return await response.json();
+    } catch (error) {
+      return null;
+    }
+  }
+
+  async function postControl(payload) {
+    try {
+      const response = await fetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      let data = null;
+      try {
+        data = await response.json();
+      } catch (error) {
+        data = null;
+      }
+      return { ok: response.ok, data };
+    } catch (error) {
+      return { ok: false, data: null };
+    }
+  }
+
+  function markControlDirty() {
+    control.dirty = true;
+    control.editSeq += 1;
+    updateControlStatus();
+  }
+
+  function stagedPayload() {
+    return {
+      action: 'staged',
+      lr: {
+        pixel: control.lr.pixel,
+        decoder: control.lr.decoder,
+        xattn: control.lr.xattn,
+      },
+      freeze: Array.from(control.freeze).sort(),
+    };
+  }
+
+  async function flushStaged() {
+    if (control.debounce) {
+      clearTimeout(control.debounce);
+      control.debounce = null;
+    }
+    const submitted = control.editSeq;
+    const { ok, data } = await postControl(stagedPayload());
+    if (!ok) {
+      updateControlStatus();
+      return;
+    }
+    if (data) control.snapshot = data;
+    if (data && submitted === control.editSeq) {
+      applyControlSnapshot(data, true);
+    }
+    updateControlStatus();
+  }
+
+  function scheduleStagedPost() {
+    if (control.debounce) clearTimeout(control.debounce);
+    control.debounce = setTimeout(() => {
+      control.debounce = null;
+      flushStaged();
+    }, CONTROL_DEBOUNCE_MS);
+  }
+
+  async function refreshControl() {
+    const data = await fetchControl();
+    if (data) applyControlSnapshot(data, false);
+  }
+
+  async function controlAction(action, question) {
+    if (question && typeof window.confirm === 'function' && !window.confirm(question)) {
+      return;
+    }
+    const { ok, data } = await postControl({ action });
+    if (ok && data) {
+      control.dirty = false;
+      applyControlSnapshot(data, true);
+    }
+  }
+
+  function bootControls() {
+    buildLrControls();
+
+    const pause = $('btn-pause');
+    if (pause) {
+      pause.addEventListener('click', () => {
+        const paused = Boolean(control.snapshot && control.snapshot.paused);
+        controlAction(paused ? 'resume' : 'pause');
+      });
+    }
+    const stop = $('btn-stop');
+    if (stop) {
+      stop.addEventListener('click', () => {
+        controlAction('stop', 'Stop training? It will stop after the current step and save last.pth.');
+      });
+    }
+    const restart = $('btn-restart');
+    if (restart) {
+      restart.addEventListener('click', () => {
+        controlAction(
+          'restart',
+          'Restart training with the staged LR/freeze changes? The run stops and relaunches from last.pth.'
+        );
+      });
+    }
+    const reset = $('btn-reset');
+    if (reset) {
+      reset.addEventListener('click', async () => {
+        if (control.debounce) {
+          clearTimeout(control.debounce);
+          control.debounce = null;
+        }
+        control.dirty = false;
+        const data = await fetchControl();
+        if (data) applyControlSnapshot(data, true);
+      });
+    }
+
+    updateControlStatus();
+    refreshControl();
+    setInterval(refreshControl, CONTROL_POLL_MS);
   }
 
   // ---------------------------------------------------------------- boot
@@ -942,6 +1370,7 @@
 
     loadSnapshot().then(() => {
       render();
+      bootControls();
       connectEvents();
     });
   }

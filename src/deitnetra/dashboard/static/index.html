@@ -43,6 +43,35 @@
       </div>
     </section>
 
+    <section class="panel span-2 controls-panel">
+      <div class="panel-head">
+        <h2>Training controls</h2>
+        <span class="dirty" id="control-dirty" hidden>* staged (applies on restart)</span>
+      </div>
+      <div class="control-status mono" id="control-status">connecting…</div>
+      <div class="control-buttons">
+        <button class="btn" id="btn-pause" type="button">Pause</button>
+        <button class="btn warn" id="btn-stop" type="button">Stop</button>
+        <button class="btn warn" id="btn-restart" type="button">Restart</button>
+        <button class="btn" id="btn-reset" type="button">Reset staged</button>
+      </div>
+      <div class="control-grid">
+        <div>
+          <div class="control-label">Learning rates</div>
+          <div class="lr-controls" id="lr-controls"></div>
+        </div>
+        <div>
+          <div class="control-label">Frozen groups</div>
+          <div class="freeze-grid empty" id="freeze-controls">
+            <p class="empty">Waiting for control_schema…</p>
+          </div>
+        </div>
+      </div>
+      <p class="control-hint muted">
+        Staged changes apply on Restart. Sliders and freezes never touch the live model.
+      </p>
+    </section>
+
     <section class="panel span-2">
       <div class="panel-head">
         <h2>Loss</h2>

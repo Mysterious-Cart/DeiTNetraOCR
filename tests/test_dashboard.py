@@ -177,3 +177,153 @@ def test_stop_is_idempotent(run_dir: Path) -> None:
     server.start()
     server.stop()
     server.stop()
+
+
+# --------------------------------------------------------------- training controls
+
+
+def _post(url: str, payload, content_type: str = "application/json"):
+    data = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={"Content-Type": content_type},
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return response.status, response.read()
+
+
+def _post_error(url: str, payload, content_type: str = "application/json"):
+    with pytest.raises(urllib.error.HTTPError) as excinfo:
+        _post(url, payload, content_type)
+    return excinfo.value.code, json.loads(excinfo.value.read())
+
+
+def test_control_get_returns_snapshot(run_dir: Path) -> None:
+    server = DashboardServer(run_dir, port=0)
+    try:
+        base = server.start()
+        status, body = _get(base + "api/control")
+        assert status == 200
+        payload = json.loads(body)
+        assert payload["paused"] is False
+        assert payload["stop"] is None
+        assert payload["staged"]["lr"].keys() == {"pixel", "decoder", "xattn"}
+        assert payload["pending_restart"] is None
+    finally:
+        server.stop()
+
+
+def test_control_pause_persists(run_dir: Path) -> None:
+    server = DashboardServer(run_dir, port=0)
+    try:
+        base = server.start()
+        status, body = _post(base + "api/control", {"action": "pause"})
+        assert status == 200
+        assert json.loads(body)["paused"] is True
+
+        on_disk = json.loads((run_dir / "control.json").read_text(encoding="utf-8"))
+        assert on_disk["paused"] is True
+
+        status, body = _post(base + "api/control", {"action": "resume"})
+        assert json.loads(body)["paused"] is False
+    finally:
+        server.stop()
+
+
+def test_control_restart_stages_pending_overrides(run_dir: Path) -> None:
+    server = DashboardServer(run_dir, port=0)
+    try:
+        base = server.start()
+        _post(
+            base + "api/control",
+            {"action": "staged", "lr": {"pixel": 2e-4}, "freeze": ["encoder.other"]},
+        )
+        _post(base + "api/control", {"action": "restart"})
+
+        status, body = _get(base + "api/control")
+        payload = json.loads(body)
+        assert payload["stop"] == "restart"
+        assert payload["pending_restart"]["lr"]["pixel"] == 2e-4
+        assert payload["pending_restart"]["freeze"] == ["encoder.other"]
+    finally:
+        server.stop()
+
+
+def test_control_staged_round_trip(run_dir: Path) -> None:
+    server = DashboardServer(run_dir, port=0)
+    try:
+        base = server.start()
+        status, body = _post(
+            base + "api/control",
+            {
+                "action": "staged",
+                "lr": {"pixel": 1e-3, "xattn": 2e-4},
+                "freeze": ["encoder.layers.0", "decoder.layers.1.cross_attn"],
+            },
+        )
+        assert status == 200
+        payload = json.loads(body)
+        assert payload["staged"]["lr"]["pixel"] == 1e-3
+        assert payload["staged"]["lr"]["xattn"] == 2e-4
+        assert payload["staged"]["lr"]["decoder"] == 5e-5  # untouched default
+        assert payload["staged"]["freeze"] == [
+            "encoder.layers.0",
+            "decoder.layers.1.cross_attn",
+        ]
+
+        status, body = _get(base + "api/control")
+        assert json.loads(body)["staged"]["freeze"] == payload["staged"]["freeze"]
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"action": "explode"},
+        {},
+        {"action": "staged"},
+        {"action": "staged", "lr": {"bogus": 1e-3}},
+        {"action": "staged", "lr": {"pixel": 0}},
+        {"action": "staged", "lr": {"pixel": 1.5}},
+        {"action": "staged", "lr": {"pixel": "fast"}},
+        {"action": "staged", "freeze": "encoder.layers.0"},
+        {"action": "staged", "freeze": [1]},
+        {"action": "staged", "freeze": ["x" * 129]},
+    ],
+)
+def test_control_rejects_invalid_actions(run_dir: Path, payload) -> None:
+    server = DashboardServer(run_dir, port=0)
+    try:
+        base = server.start()
+        code, body = _post_error(base + "api/control", payload)
+        assert code == 400
+        assert body["error"]
+    finally:
+        server.stop()
+
+
+def test_control_rejects_wrong_content_type(run_dir: Path) -> None:
+    server = DashboardServer(run_dir, port=0)
+    try:
+        base = server.start()
+        code, body = _post_error(
+            base + "api/control", {"action": "pause"}, content_type="text/plain"
+        )
+        assert code == 400
+        assert "application/json" in body["error"]
+    finally:
+        server.stop()
+
+
+def test_unknown_post_route_is_404(run_dir: Path) -> None:
+    server = DashboardServer(run_dir, port=0)
+    try:
+        base = server.start()
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            _post(base + "api/other", {"action": "pause"})
+        assert excinfo.value.code == 404
+    finally:
+        server.stop()

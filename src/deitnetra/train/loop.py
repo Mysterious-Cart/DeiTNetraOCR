@@ -9,6 +9,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from ..model.model import DeiTNetraOCR
+from .control import TrainingStopped
 from .loss import combined_loss
 
 
@@ -110,6 +111,7 @@ def train_one_epoch(
     grad_clip_norm: float = 1.0,
     logger: Any = None,
     epoch: int = 0,
+    control: Any = None,
 ) -> tuple[float, int, float, int]:
     """Train for one epoch.
 
@@ -128,9 +130,15 @@ def train_one_epoch(
         grad_clip_norm: Global-norm clip value for gradients.
         logger: Optional ``RunLogger`` for structured step events.
         epoch: Zero-based epoch for events.
+        control: Optional :class:`~deitnetra.train.control.ControlState`; when
+            given it is polled before every step so a dashboard pause/stop
+            takes effect between steps, not only between epochs.
 
     Returns:
         ``(mean_loss, total_targets, mean_grad_norm, step_count)``.
+
+    Raises:
+        TrainingStopped: when the dashboard requests a stop or restart.
     """
     total_loss = 0.0
     total_targets = 0
@@ -138,6 +146,20 @@ def train_one_epoch(
     step_count = 0
     
     for step, batch in enumerate(loader):
+        if control is not None:
+            control_state = control.poll()
+            if control_state.get("stop"):
+                raise TrainingStopped(restart=control_state["stop"] == "restart")
+            if control_state.get("paused"):
+                if logger is not None:
+                    logger.event("control", action="paused", epoch=epoch, step=step)
+                control.wait_if_paused()
+                control_state = control.poll()
+                if control_state.get("stop"):
+                    raise TrainingStopped(restart=control_state["stop"] == "restart")
+                if logger is not None:
+                    logger.event("control", action="resumed", epoch=epoch, step=step)
+
         if max_steps > 0 and step >= max_steps:
             break
             

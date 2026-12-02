@@ -5,6 +5,8 @@ Routes
 ``GET /``                 self-contained ``static/index.html``
 ``GET /static/<file>``    ``app.js`` / ``style.css`` and friends
 ``GET /api/state``        ``{"events": [...], "files": [...]}`` snapshot
+``GET /api/control``      current ``control.json`` state
+``POST /api/control``     pause / resume / stop / restart / stage changes
 ``GET /api/identity``     ``{"run_dir": ..., "server": ...}`` (binding check)
 ``GET /events``           Server-Sent Events tail of ``logs/events.jsonl``
 ``GET /artifacts/<rel>``  files under the run directory only
@@ -18,6 +20,7 @@ immediately; disconnects are swallowed and the handler exits cleanly.
 from __future__ import annotations
 
 import json
+import math
 import sys
 import threading
 import time
@@ -30,6 +33,11 @@ from urllib.parse import parse_qs, unquote, urlsplit
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _EVENTS_POLL_SECONDS = 0.2
 _HEARTBEAT_SECONDS = 15.0
+_MAX_CONTROL_BODY = 64 * 1024
+_CONTROL_ACTIONS = frozenset({"pause", "resume", "stop", "restart", "staged"})
+_LR_KEYS = frozenset({"pixel", "decoder", "xattn"})
+_MAX_FREEZE_ENTRIES = 128
+_MAX_FREEZE_CHARS = 128
 
 _MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -261,6 +269,12 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
+    def do_POST(self) -> None:  # noqa: N802 - stdlib signature
+        try:
+            self._route_post()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
     # -- routing ---------------------------------------------------------
 
     def _route(self) -> None:
@@ -273,6 +287,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self._serve_static(unquote(path[len("/static/"):]))
         elif path == "/api/state":
             self._serve_state()
+        elif path == "/api/control":
+            self._serve_control()
         elif path == "/api/identity":
             self._serve_identity()
         elif path == "/events":
@@ -360,6 +376,130 @@ class _DashboardHandler(BaseHTTPRequestHandler):
     def _serve_identity(self) -> None:
         run_dir: Path = self.server.run_dir  # type: ignore[attr-defined]
         self._respond_json({"run_dir": str(run_dir), "server": self.server_version})
+
+    # -- training controls -----------------------------------------------
+
+    def _route_post(self) -> None:
+        parts = urlsplit(self.path)
+        if parts.path != "/api/control":
+            self._respond(404, b"Not found\n", "text/plain; charset=utf-8")
+            return
+        self._serve_control_post()
+
+    def _respond_error(self, status: int, message: str) -> None:
+        body = json.dumps({"error": message}, ensure_ascii=False).encode("utf-8")
+        self._respond(status, body, "application/json; charset=utf-8")
+
+    def _serve_control(self) -> None:
+        # Imported lazily: the dashboard module must not import the trainer.
+        from ..train.control import ControlState
+
+        run_dir: Path = self.server.run_dir  # type: ignore[attr-defined]
+        self._respond_json(ControlState(run_dir).snapshot())
+
+    def _serve_control_post(self) -> None:
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            self._respond_error(400, "Content-Type must be application/json")
+            return
+
+        raw_length = self.headers.get("Content-Length")
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError):
+            self._respond_error(400, "Content-Length is required")
+            return
+        if length < 0 or length > _MAX_CONTROL_BODY:
+            self._respond_error(400, "request body too large")
+            return
+        try:
+            body = self.rfile.read(length)
+        except OSError:
+            self._respond_error(400, "could not read request body")
+            return
+
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._respond_error(400, "body must be valid JSON")
+            return
+        if not isinstance(payload, dict):
+            self._respond_error(400, "body must be a JSON object")
+            return
+
+        from ..train.control import ControlState
+
+        run_dir: Path = self.server.run_dir  # type: ignore[attr-defined]
+        control = ControlState(run_dir)
+        try:
+            result = self._apply_control(control, payload)
+        except ValueError as exc:
+            self._respond_error(400, str(exc))
+            return
+        except OSError as exc:
+            self._respond_error(500, f"could not write control state: {exc}")
+            return
+        self._respond_json(result)
+
+    @staticmethod
+    def _apply_control(control, payload: dict) -> dict:
+        """Validate one control action and persist it; returns the snapshot."""
+        action = payload.get("action")
+        if not isinstance(action, str) or action not in _CONTROL_ACTIONS:
+            raise ValueError(
+                "action must be one of: " + ", ".join(sorted(_CONTROL_ACTIONS))
+            )
+
+        if action == "pause":
+            return control.set_paused(True)
+        if action == "resume":
+            return control.set_paused(False)
+        if action == "stop":
+            return control.request_stop(False)
+        if action == "restart":
+            # Copy staged LR/freeze into the one-shot pending_restart slot so
+            # the relaunched process picks them up exactly once.
+            control.stage_for_restart()
+            return control.request_stop(True)
+
+        lr = payload.get("lr")
+        freeze = payload.get("freeze")
+        if lr is None and freeze is None:
+            raise ValueError("staged requires 'lr' or 'freeze'")
+
+        cleaned_lr = None
+        if lr is not None:
+            if not isinstance(lr, dict):
+                raise ValueError("lr must be an object")
+            unknown = sorted(set(lr) - _LR_KEYS)
+            if unknown:
+                raise ValueError(f"unknown lr keys: {unknown}")
+            cleaned_lr = {}
+            for key, value in lr.items():
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"lr.{key} must be a number")
+                number = float(value)
+                if not math.isfinite(number) or not 0.0 < number <= 1.0:
+                    raise ValueError(f"lr.{key} must be a finite number in (0, 1.0]")
+                cleaned_lr[key] = number
+
+        cleaned_freeze = None
+        if freeze is not None:
+            if not isinstance(freeze, list):
+                raise ValueError("freeze must be a list of strings")
+            if len(freeze) > _MAX_FREEZE_ENTRIES:
+                raise ValueError(f"freeze accepts at most {_MAX_FREEZE_ENTRIES} entries")
+            cleaned_freeze = []
+            for item in freeze:
+                if not isinstance(item, str):
+                    raise ValueError("freeze entries must be strings")
+                if len(item) > _MAX_FREEZE_CHARS:
+                    raise ValueError(
+                        f"freeze entries must be at most {_MAX_FREEZE_CHARS} characters"
+                    )
+                cleaned_freeze.append(item)
+
+        return control.set_staged(lr=cleaned_lr, freeze=cleaned_freeze)
 
     # -- Server-Sent Events ----------------------------------------------
 

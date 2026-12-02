@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 import time
 import traceback
@@ -24,6 +26,12 @@ from ..train.checkpoint import (
     restore_rng_state,
     save_checkpoint,
     validate_resume_config,
+)
+from ..train.control import (
+    ControlState,
+    TrainingStopped,
+    apply_start_overrides,
+    parameter_groups,
 )
 from ..train.evaluate import evaluate_teacher_forced, evaluate_greedy
 from ..train.loop import train_one_epoch
@@ -176,6 +184,61 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _group_label(group_id: str) -> str:
+    """Human-friendly label for a control freeze group id."""
+    parts = group_id.split(".")
+    if len(parts) == 3 and parts[1] == "layers" and parts[2].isdigit():
+        return f"{parts[0]} L{int(parts[2])}"
+    if len(parts) == 4 and parts[1] == "layers" and parts[2].isdigit():
+        suffix = "cross-attn" if parts[3] == "cross_attn" else parts[3]
+        return f"{parts[0]} L{int(parts[2])} {suffix}"
+    return group_id.replace(".", " ")
+
+
+def _restart_argv() -> list[str]:
+    """Arguments that re-execute this trainer in a detached process.
+
+    ``python -m deitnetra.cli.train`` leaves ``sys.argv[0]`` pointing at
+    ``train.py``, which cannot be run as a script (it uses package-relative
+    imports), and the ``deitnetra-train`` console script is a native launcher.
+    Running the module through ``-c`` works for both while keeping the
+    interpreter and inherited environment.
+    """
+    return [
+        "-c",
+        "from deitnetra.cli.train import main; raise SystemExit(main())",
+        *sys.argv[1:],
+    ]
+
+
+def _relaunch(argv: list[str]) -> bool:
+    """Spawn a fresh trainer process with the same arguments.
+
+    Returns ``True`` when the child was created.  A failed relaunch must not
+    take the current process down - the caller keeps running instead.
+    """
+    cmd = [sys.executable, *argv]
+    if not any(arg == "--resume" or str(arg).startswith("--resume=") for arg in cmd[2:]):
+        cmd.extend(["--resume", "auto"])
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(
+            cmd,
+            cwd=os.getcwd(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+        return True
+    except Exception as exc:  # pragma: no cover - depends on the host process table
+        print(f"relaunch failed, staying alive: {exc}", flush=True)
+        return False
+
+
 def main() -> int:
     """Main training function."""
     args = parse_args()
@@ -261,6 +324,60 @@ def main() -> int:
         total_params = sum(p.numel() for p in model.parameters())
         run_log.log(f"Model has {total_params:,} parameters")
 
+        default_lr = {
+            "pixel": config.train.base_lr,
+            "decoder": config.train.base_lr * config.train.decoder_lr_scale,
+            "xattn": (
+                config.train.base_lr
+                * config.train.decoder_lr_scale
+                * config.train.xattn_lr_scale
+            ),
+        }
+        control = ControlState(out_dir, lr=default_lr)
+        # Seed the file with this run's defaults (so the dashboard shows the
+        # real LRs) and clear live flags left over from a previous run; a
+        # stale ``stop`` would otherwise abort the restarted run immediately.
+        startup_state = control.read()
+        if (
+            not control.path.exists()
+            or startup_state.get("stop")
+            or startup_state.get("paused")
+        ):
+            startup_state["stop"] = None
+            startup_state["paused"] = False
+            control.write(startup_state)
+
+        groups = parameter_groups(model)
+        run_log.event(
+            "control_schema",
+            groups=[
+                {"id": group_id, "label": _group_label(group_id), "params": count}
+                for group_id, count in groups.items()
+            ],
+            lr=default_lr,
+        )
+
+        overrides = control.consume_pending_restart()
+        if overrides:
+            applied = apply_start_overrides(model, overrides, config)
+            overrides_lr = applied
+            frozen = list(overrides.get("freeze") or [])
+            run_log.log(
+                "Control overrides on startup: lr pixel=%.3e, decoder=%.3e, "
+                "cross-attn=%.3e; frozen groups=%s"
+                % (
+                    overrides_lr["pixel"],
+                    overrides_lr["decoder"],
+                    overrides_lr["xattn"],
+                    ", ".join(frozen) if frozen else "(none)",
+                )
+            )
+            run_log.event(
+                "control", action="applied", lr=overrides_lr, freeze=frozen
+            )
+        else:
+            overrides_lr = default_lr
+
         run_log.log("Creating data loaders...")
         train_loader = build_dataloader(
             train_samples,
@@ -292,7 +409,15 @@ def main() -> int:
         )
 
         run_log.log("Creating optimizer...")
-        base_lr = config.train.base_lr
+        base_lr = overrides_lr["pixel"]
+        pixel_lr = overrides_lr["pixel"]
+        decoder_lr = overrides_lr["decoder"]
+        xattn_lr = overrides_lr["xattn"]
+        # lr_scale keeps each group's ratio to the pixel LR so the epoch
+        # schedule (which multiplies lr * lr_scale) preserves the intent.
+        decoder_scale = decoder_lr / pixel_lr if pixel_lr else 1.0
+        xattn_scale = xattn_lr / pixel_lr if pixel_lr else 1.0
+
         pixel_params = []
         decoder_params = []
         cross_attn_params = []
@@ -308,18 +433,14 @@ def main() -> int:
                 pixel_params.append(param)
 
         param_groups = [
-            {"params": pixel_params, "lr": base_lr, "lr_scale": 1.0},
-            {"params": decoder_params, "lr": base_lr * config.train.decoder_lr_scale,
-             "lr_scale": config.train.decoder_lr_scale},
-            {"params": cross_attn_params,
-             "lr": base_lr * config.train.decoder_lr_scale * config.train.xattn_lr_scale,
-             "lr_scale": config.train.decoder_lr_scale * config.train.xattn_lr_scale},
+            {"params": pixel_params, "lr": pixel_lr, "lr_scale": 1.0},
+            {"params": decoder_params, "lr": decoder_lr, "lr_scale": decoder_scale},
+            {"params": cross_attn_params, "lr": xattn_lr, "lr_scale": xattn_scale},
         ]
         run_log.log("  lr groups: pixel %.1e (%d tensors) | decoder %.1e (%d) | cross-attn %.1e (%d)"
-                    % (base_lr, len(pixel_params),
-                       base_lr * config.train.decoder_lr_scale, len(decoder_params),
-                       base_lr * config.train.decoder_lr_scale * config.train.xattn_lr_scale,
-                       len(cross_attn_params)))
+                    % (pixel_lr, len(pixel_params),
+                       decoder_lr, len(decoder_params),
+                       xattn_lr, len(cross_attn_params)))
         optimizer = torch.optim.Adam(param_groups, weight_decay=config.train.weight_decay)
         lr_fn = get_lr_schedule(config.train.scheduler)
 
@@ -352,7 +473,22 @@ def main() -> int:
             return 0
 
         run_log.log("Starting training...")
+        relaunch_argv = _restart_argv()
+        stop_request: TrainingStopped | None = None
+        current_epoch = start_epoch
         for epoch in range(start_epoch, config.train.epochs):
+            state = control.poll()
+            if state.get("stop"):
+                stop_request = TrainingStopped(restart=state["stop"] == "restart")
+                break
+            if state.get("paused"):
+                control.wait_if_paused(run_log.log)
+                state = control.poll()
+                if state.get("stop"):
+                    stop_request = TrainingStopped(restart=state["stop"] == "restart")
+                    break
+            current_epoch = epoch
+
             if hasattr(train_loader.batch_sampler, "set_epoch"):
                 train_loader.batch_sampler.set_epoch(epoch)
 
@@ -366,22 +502,27 @@ def main() -> int:
 
             epoch_started = time.time()
             start_time = time.time()
-            train_loss, train_targets, grad_norm, steps = train_one_epoch(
-                model,
-                train_loader,
-                optimizer,
-                device,
-                use_bf16,
-                max_steps=args.max_steps,
-                grad_clip_norm=config.train.grad_clip_norm,
-                kd_weight=config.train.kd_weight,
-                kd_temp=config.train.kd_temp,
-                eos_weight=config.train.eos_weight,
-                teacher=teacher,
-                log_every=config.train.log_every,
-                logger=run_log,
-                epoch=epoch,
-            )
+            try:
+                train_loss, train_targets, grad_norm, steps = train_one_epoch(
+                    model,
+                    train_loader,
+                    optimizer,
+                    device,
+                    use_bf16,
+                    max_steps=args.max_steps,
+                    grad_clip_norm=config.train.grad_clip_norm,
+                    kd_weight=config.train.kd_weight,
+                    kd_temp=config.train.kd_temp,
+                    eos_weight=config.train.eos_weight,
+                    teacher=teacher,
+                    log_every=config.train.log_every,
+                    logger=run_log,
+                    epoch=epoch,
+                    control=control,
+                )
+            except TrainingStopped as stop:
+                stop_request = stop
+                break
             global_step += steps
             train_time = time.time() - start_time
 
@@ -482,6 +623,49 @@ def main() -> int:
                 global_step=global_step,
                 best_cer=best_cer,
             )
+
+            state = control.poll()
+            if state.get("stop"):
+                stop_request = TrainingStopped(restart=state["stop"] == "restart")
+                break
+            if state.get("paused"):
+                control.wait_if_paused(run_log.log)
+                state = control.poll()
+                if state.get("stop"):
+                    stop_request = TrainingStopped(restart=state["stop"] == "restart")
+                    break
+
+        if stop_request is not None:
+            run_log.log("Stopping on dashboard request")
+            stop_target = out_dir / "last.pth"
+            try:
+                save_checkpoint(
+                    stop_target, model, config, current_epoch, best_cer, optimizer,
+                    is_best=False, best_cer=best_cer, global_step=global_step,
+                )
+                run_log.event(
+                    "checkpoint", epoch=current_epoch, path=str(stop_target),
+                    is_best=False, best_cer=best_cer, reason="stop",
+                )
+            except Exception as exc:  # a failed stop-save must not block shutdown
+                run_log.event("error", message=str(exc), where="stop-checkpoint")
+            run_log.event("status", state="stopped", restart=bool(stop_request.restart))
+            if stop_request.restart:
+                # Stop the dashboard before spawning: on Windows a second
+                # listener on the same port shadows the first and the child
+                # would serve a dead UI.
+                if dashboard is not None:
+                    try:
+                        dashboard.stop()
+                    except Exception:
+                        pass
+                    dashboard = None
+                time.sleep(0.5)
+                if _relaunch(relaunch_argv):
+                    run_log.log("Restart launched in a detached process")
+                    return 0
+                run_log.log("relaunch failed, staying alive")
+            return 0
 
         run_log.log(f"Training complete. Best CER: {best_cer:.4f}")
         run_log.event("status", state="completed", best_cer=best_cer)
