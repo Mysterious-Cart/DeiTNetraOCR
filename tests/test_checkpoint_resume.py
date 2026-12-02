@@ -124,3 +124,35 @@ def test_rng_roundtrip():
     assert torch.equal(a, torch.rand(1))
     assert b == random.random()
     assert c == np.random.rand()
+
+
+def test_restore_rng_state_coerces_dtype_and_device():
+    """A CPU checkpoint loaded onto CUDA yields CUDA tensors; restore must cope.
+
+    ``load_checkpoint`` uses ``map_location=device``, so the saved CPU RNG
+    state arrives on the GPU as a uint8 CUDA tensor, which
+    ``torch.set_rng_state`` rejects ("must be a torch.ByteTensor").
+    """
+    torch.manual_seed(7)
+    state = capture_rng_state()
+    expected = torch.rand(2)
+    state["torch"] = state["torch"].to(torch.int64)
+    if torch.cuda.is_available():
+        state["torch"] = state["torch"].to("cuda")
+    restore_rng_state(state)
+    assert torch.equal(expected, torch.rand(2))
+
+
+def test_load_checkpoint_on_device_then_restore(tmp_path):
+    """End-to-end: save on CPU, load with a non-CPU device, restore RNG."""
+    model = _model()
+    path = tmp_path / "last.pth"
+    torch.manual_seed(11)
+    state = capture_rng_state()
+    expected = torch.rand(1)
+    save_checkpoint(path, model, _config(_model_config()), 0, 1.0, rng_state=state)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    meta = load_checkpoint(path, _model(), device=device, strict=True)
+    restore_rng_state(meta["rng_state"])
+    assert torch.equal(expected, torch.rand(1))

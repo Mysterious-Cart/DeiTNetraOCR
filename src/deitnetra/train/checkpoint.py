@@ -59,6 +59,20 @@ def capture_rng_state() -> dict[str, Any]:
     return state
 
 
+def _byte_tensor(value: Any) -> torch.Tensor:
+    """Coerce a saved RNG state to a CPU uint8 tensor.
+
+    ``torch.load(..., map_location=device)`` moves every tensor in the
+    checkpoint - including the CPU RNG state - to CUDA, while both
+    ``torch.set_rng_state`` and ``torch.cuda.set_rng_state`` require a CPU
+    ``ByteTensor``. Coercing here makes a CPU run resumable on the GPU (and
+    vice versa).
+    """
+    if torch.is_tensor(value):
+        return value.detach().to(device="cpu", dtype=torch.uint8)
+    return torch.as_tensor(value, dtype=torch.uint8)
+
+
 def restore_rng_state(state: dict[str, Any] | None) -> None:
     """Restore RNG state produced by :func:`capture_rng_state`."""
     if not state:
@@ -68,9 +82,11 @@ def restore_rng_state(state: dict[str, Any] | None) -> None:
     if "numpy" in state:
         _set_numpy_rng_state(state["numpy"])
     if "torch" in state:
-        torch.set_rng_state(state["torch"])
+        torch.set_rng_state(_byte_tensor(state["torch"]))
     if "cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
+        saved = list(state["cuda"] or [])
+        for index, item in enumerate(saved[: torch.cuda.device_count()]):
+            torch.cuda.set_rng_state(_byte_tensor(item), index)
 
 
 def resolve_resume_path(out_dir: str | Path, resume: str | None) -> Path | None:
