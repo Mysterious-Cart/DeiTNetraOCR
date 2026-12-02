@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Tooling
+.idea/
+.vscode/
+
+# Runtime artifacts
+artifacts/
+logs/
+
+# Superpowers scratch
+.superpowers/
+
+# OS
+Thumbs.db
+.DS_Store

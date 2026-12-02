@@ -1,0 +1,32 @@
+{
+  "files_changed": [
+    "src/deitnetra/config.py",
+    "src/deitnetra/model/model.py",
+    "src/deitnetra/model/layerscale.py",
+    "src/deitnetra/model/collapse.py",
+    "src/deitnetra/train/checkpoint.py",
+    "src/deitnetra/train/weights.py",
+    "src/deitnetra/cli/train.py"
+  ],
+  "param_counts": {
+    "without_layerscale": 15310564,
+    "with_layerscale": 15313636,
+    "increase": 3072
+  },
+  "gamma_equality": {
+    "max_difference": 1.79e-07,
+    "verified": true
+  },
+  "memory_cosine": {
+    "init_0.0": 0.4271,
+    "init_0.01": 0.0151,
+    "improvement": "96.5% reduction"
+  },
+  "warm_start_seeding": {
+    "tensors_loaded": 50,
+    "parameters_loaded": 3558144,
+    "encoder_percent": 43
+  },
+  "gate_line": "gate: memory_cos=0.0143, xattn_entropy=0.9973, xattn_step_cos=0.9689, tokens=512, gamma_mean=0.0100",
+  "verification_complete": true
+}

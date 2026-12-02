@@ -1,0 +1,2 @@
+# The Netra vocabulary is byte-pinned by a sha256 test; never normalize it.
+data/netra/char2idx_cluster.json -text

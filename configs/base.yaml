@@ -1,0 +1,50 @@
+# Base configuration for DeiTNetraOCR
+model:
+  vocab_size: 2101
+  d_model: 384
+  nhead: 8
+  num_encoder_layers: 6
+  num_decoder_layers: 2
+  dim_feedforward: 1024
+  decoder_dim_feedforward: 1536
+  dropout: 0.1
+  patch_size: 8
+  stem_layers: 1
+  in_channels: 1
+  max_tokens_per_line: 2048
+  max_factor: 16
+  max_decode_len: 512
+  enc_d_model: 0  # 0 = same as d_model
+  enc_layers: 0   # 0 = same as num_encoder_layers
+  mem_proj: true
+  use_bilstm: false
+  bilstm_layers: 1
+  pos_max_h: 64
+  pos_max_w: 2048
+  pos_mode: "table"  # "table" or "xy"
+  pos_freqs: 16
+  qk_norm: false
+  pad_id: 0
+  sos_id: 2
+  eos_id: 3
+  unk_id: 1
+
+train:
+  epochs: 10
+  batch_tokens: 8192
+  max_batch_images: 64
+  base_lr: 5e-4
+  min_lr: 5e-5
+  warmup_epochs: 1
+  scheduler: "cosine"  # "cosine", "linear", "constant"
+  grad_clip_norm: 1.0
+  seed: 42
+  early_stop_patience: 0  # 0 = disabled
+
+data:
+  num_workers: 4
+  train_manifest: "data/train.tsv"
+  dev_manifest: "data/dev.tsv"
+
+tokenizer:
+  char2idx_json: "data/netra/char2idx_cluster.json"
