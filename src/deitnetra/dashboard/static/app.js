@@ -488,8 +488,92 @@
       const label = document.createElement('span');
       label.textContent = item.label;
       wrap.append(swatch, label);
+      if (item.tip) {
+        wrap.style.cursor = 'help';
+        wrap.addEventListener('mouseenter', () => showTip(wrap, item.tip));
+        wrap.addEventListener('mouseleave', hideTip);
+      }
       element.appendChild(wrap);
     });
+  }
+
+  // ---------------------------------------------------------------- legend tooltip
+
+  let tipEl = null;
+
+  function tipNode() {
+    if (!tipEl) {
+      tipEl = document.createElement('div');
+      tipEl.className = 'legend-tip';
+      tipEl.hidden = true;
+      document.body.appendChild(tipEl);
+    }
+    return tipEl;
+  }
+
+  function showTip(anchor, lines) {
+    const el = tipNode();
+    el.textContent = '';
+    lines.forEach(([name, value]) => {
+      const row = document.createElement('div');
+      row.className = 'tip-row';
+      const key = document.createElement('span');
+      key.textContent = name;
+      const val = document.createElement('b');
+      val.textContent = value;
+      row.append(key, val);
+      el.appendChild(row);
+    });
+    el.hidden = false;
+    const rect = anchor.getBoundingClientRect();
+    let left = rect.left;
+    let top = rect.bottom + 6;
+    if (left + el.offsetWidth > window.innerWidth - 4) {
+      left = Math.max(4, window.innerWidth - el.offsetWidth - 4);
+    }
+    if (top + el.offsetHeight > window.innerHeight - 4) {
+      top = Math.max(4, rect.top - el.offsetHeight - 6);
+    }
+    el.style.left = left + 'px';
+    el.style.top = top + 'px';
+  }
+
+  function hideTip() {
+    if (tipEl) tipEl.hidden = true;
+  }
+
+  function seriesStats(points) {
+    const ys = (points || []).map((point) => point.y);
+    if (!ys.length) return null;
+    let min = Infinity;
+    let max = -Infinity;
+    ys.forEach((y) => {
+      if (y < min) min = y;
+      if (y > max) max = y;
+    });
+    return { last: ys[ys.length - 1], min, max, count: ys.length };
+  }
+
+  function lossTip(points) {
+    const stats = seriesStats(points);
+    if (!stats) return [['status', 'no data']];
+    return [
+      ['latest', fmtValue(stats.last)],
+      ['min', fmtValue(stats.min)],
+      ['max', fmtValue(stats.max)],
+      ['points', String(stats.count)],
+    ];
+  }
+
+  function cerTip(points, key) {
+    const rows = (points || [])
+      .filter((point) => Number.isFinite(point[key]))
+      .map((point) => ['ep ' + point.epoch, (point[key] * 100).toFixed(2) + '%']);
+    if (!rows.length) return [['status', 'no data']];
+    const values = rows.map((row) => parseFloat(row[1]));
+    rows.push(['min', Math.min(...values).toFixed(2) + '%']);
+    rows.push(['max', Math.max(...values).toFixed(2) + '%']);
+    return rows;
   }
 
   // ---------------------------------------------------------------- metrics
@@ -738,12 +822,12 @@
     }
 
     legend($('loss-legend'), [
-      { label: 'step loss', color: COLORS.teal },
-      { label: 'epoch train', color: COLORS.amber },
+      { label: 'step loss', color: COLORS.teal, tip: lossTip(d.lossPoints) },
+      { label: 'epoch train', color: COLORS.amber, tip: lossTip(d.epochLossPoints) },
     ]);
     legend($('cer-legend'), [
-      { label: 'teacher', color: COLORS.teal },
-      { label: 'greedy', color: COLORS.violet },
+      { label: 'teacher', color: COLORS.teal, tip: cerTip(d.cerPoints, 'teacher') },
+      { label: 'greedy', color: COLORS.violet, tip: cerTip(d.cerPoints, 'greedy') },
     ]);
 
     chart($('loss-chart'), [
