@@ -21,20 +21,87 @@ def _unwrap_state_dict(state):
     return state
 
 
-def load_encoder_weights(model: DeiTNetraOCR, path: str | Path, log) -> int:
-    """Seed DeiTNetraOCR's random encoder from a pretrained ViT (DeiT-Small) checkpoint.
+def _adapt_patch_embed(
+    weight: torch.Tensor,
+    in_channels: int,
+    patch_size: int,
+) -> torch.Tensor | None:
+    """Fold DeiT's ``3 x 16 x 16`` patch kernel onto our ``C x 8 x 8`` grid.
 
-    DeiT-Small (12L, d384, 6 heads, patch16) and DeiTNetraOCR's encoder (6L, d384, 8 heads,
-    patch8) share the one thing that matters for a weight load: each attention block's
-    in_proj is stored flat as (3*d, d)=(1152, 384) regardless of head count, so the
-    q/k/v projections load cleanly into our 8-head MultiheadAttention. LayerNorm and
-    out_proj shapes match too. Only the FFN (DeiT fc1/fc2 are 1536 vs our 1024) and the
-    patch embedding (DeiT 3ch/patch16/fixed-224 vs our 1ch/patch8/native-res) cannot
-    load and stay random — that is deliberate, so native resolution and the 1-channel
-    front-end are preserved (we seed the *representation*, not the front-end).
+    Two changes are needed to reuse the pretrained stem:
+    * RGB -> grayscale by averaging the colour channels.
+    * 16x16 -> PxP by averaging each ``f x f`` block, where ``f = 16 / P``.
+      Averaging (not summing) keeps the response magnitude comparable to a
+      single PxP kernel, so the positional embeddings keep their relative scale.
 
-    We take the first 6 of DeiT's 12 blocks (the lower blocks are the coarse/low-freq
-    features; the higher ones are fine-grained and less transferable to a new task).
+    Returns ``None`` when the source kernel cannot be folded onto the target
+    (e.g. the target patch is larger than 16, or the channel counts differ in a
+    way this function does not handle).
+    """
+    w = weight.detach().float()
+    if w.dim() != 4:
+        return None
+    if w.shape[1] != in_channels:
+        if w.shape[1] == 3 and in_channels == 1:
+            w = w.mean(dim=1, keepdim=True)
+        else:
+            return None
+    src = int(w.shape[-1])
+    if src != patch_size:
+        if patch_size <= 0 or src % patch_size:
+            return None
+        f = src // patch_size
+        w = w.reshape(
+            w.shape[0], w.shape[1], patch_size, f, patch_size, f
+        ).mean(dim=(3, 5))
+    return w
+
+
+def _truncate_to(src: torch.Tensor, dst_shape: tuple[int, ...]) -> torch.Tensor | None:
+    """Crop ``src`` to ``dst_shape`` when it is at least that large per dimension."""
+    if tuple(src.shape) == tuple(dst_shape):
+        return src
+    out = src
+    for dim, size in enumerate(dst_shape):
+        if dim >= out.dim() or out.shape[dim] < size:
+            return None
+        out = out.narrow(dim, 0, size)
+    return out
+
+
+def load_encoder_weights(
+    model: DeiTNetraOCR,
+    path: str | Path,
+    log,
+    layer_scale: float | None = None,
+) -> int:
+    """Seed DeiTNetraOCR's encoder from a pretrained DeiT-Small checkpoint.
+
+    DeiT-Small (12L, d384, 6 heads, patch16) and DeiTNetraOCR's encoder (6L,
+    d384, 8 heads, patch8) share the two things that matter for a weight load:
+
+    * Each attention block's in_proj is stored flat as ``(3*d, d) = (1152, 384)``
+      regardless of head count, so q/k/v load cleanly into our 8-head module.
+    * The MLP is a plain two-layer GELU block. DeiT's is 1536 wide and ours may
+      be narrower; we crop the extra hidden units instead of leaving the FFN
+      random.
+
+    The patch stem (DeiT ``3ch/16x16`` vs our ``1ch/PxP`` native-resolution
+    front-end) is adapted by :func:`_adapt_patch_embed`: colour channels are
+    averaged and the 16x16 kernel is folded to the configured patch size. This
+    keeps the pretrained low-level filters while preserving our 8x8 tokens.
+
+    We take the first ``min(len(our layers), len(DeiT blocks))`` blocks. For the
+    default 6-layer encoder that is the lower half of DeiT-Small (coarse
+    features), which transfers better than the fine-grained top blocks.
+
+    ``layer_scale`` overrides the encoder's LayerScale gain after seeding. The
+    configured ``layer_scale_init`` (1e-2) is an *anti-collapse* value for
+    training from scratch: it makes every block contribute only 1% of its output
+    at step 0, which would damp the pretrained weights almost to nothing. Pass
+    ``1.0`` to run the seeded blocks at full strength (the standard choice when
+    fine-tuning a pretrained ViT), or a smaller value to keep some damping.
+    ``None`` leaves the configured initialisation alone.
     """
     state = _unwrap_state_dict(torch.load(path, map_location="cpu", weights_only=True))
 
@@ -62,13 +129,46 @@ def load_encoder_weights(model: DeiTNetraOCR, path: str | Path, log) -> int:
         if ".layer." in _k:
             own_legacy.setdefault(_k.replace(".layer.", "."), _v)
 
-    n_layers = model.encoder.layers.layers.__len__()  # 6
+    n_layers = len(model.encoder.layers.layers)
+    deit_blocks = sum(
+        1 for k in state if k.startswith("blocks.") and k.endswith(".attn.qkv.weight")
+    )
+    n_blocks = min(n_layers, deit_blocks) if deit_blocks else n_layers
     remap: dict[str, torch.Tensor] = {}
-    for i in range(min(6, n_layers)):
+    for i in range(n_blocks):
+        p = f"encoder.layers.layers.{i}."
         for dkey, okey in block_map(i).items():
             if (dkey in state and okey in own_legacy
                     and tuple(state[dkey].shape) == tuple(own_legacy[okey].shape)):
                 remap[okey] = state[dkey]
+        # FFN: load (and crop to our hidden width) instead of staying random.
+        for dkey, okey in (
+            (f"blocks.{i}.mlp.fc1.weight", p + "linear1.weight"),
+            (f"blocks.{i}.mlp.fc1.bias", p + "linear1.bias"),
+            (f"blocks.{i}.mlp.fc2.weight", p + "linear2.weight"),
+            (f"blocks.{i}.mlp.fc2.bias", p + "linear2.bias"),
+        ):
+            if dkey in state and okey in own_legacy:
+                value = _truncate_to(state[dkey], tuple(own_legacy[okey].shape))
+                if value is not None:
+                    remap[okey] = value
+
+    # Patch stem: fold DeiT's 3x16x16 kernel onto our 1ch/PxP grid.
+    stem_loaded = False
+    pe_key, pe_bias = "patch_embed.proj.weight", "patch_embed.proj.bias"
+    okey = "patchify.proj.weight"
+    if pe_key in state and okey in own_legacy:
+        folded = _adapt_patch_embed(
+            state[pe_key], own_legacy[okey].shape[1], own_legacy[okey].shape[-1]
+        )
+        if folded is not None and tuple(folded.shape) == tuple(own_legacy[okey].shape):
+            remap[okey] = folded.to(own_legacy[okey].dtype)
+            stem_loaded = True
+            okey_b = "patchify.proj.bias"
+            if (pe_bias in state and okey_b in own_legacy
+                    and tuple(state[pe_bias].shape) == tuple(own_legacy[okey_b].shape)):
+                remap[okey_b] = state[pe_bias]
+
     # final norm
     for dkey, okey in [("norm.weight", "encoder.final_norm.weight"),
                        ("norm.bias", "encoder.final_norm.bias")]:
@@ -84,11 +184,27 @@ def load_encoder_weights(model: DeiTNetraOCR, path: str | Path, log) -> int:
     
     model.load_state_dict(remap, strict=False)
     n_params = sum(v.numel() for v in remap.values())
+    ffn_note = "FFN cropped" if any(k.endswith("linear1.weight") for k in remap) else "FFN random"
     log(f"  encoder seeded from {Path(path).name}: {len(remap)} tensors, "
         f"{n_params:,} params ({100*n_params/sum(p.numel() for p in model.encoder.parameters()):.0f}% of encoder); "
-        f"FFN + patch-emb stay random")
+        f"stem={'adapted' if stem_loaded else 'random'}, {ffn_note}")
     if "dist_token" in state:
         log("  distilled DeiT checkpoint: cls_token/dist_token/pos_embed/heads excluded")
+
+    if layer_scale is not None:
+        from ..model.layerscale import LayerScale
+
+        gammas = [
+            m for m in model.encoder.modules() if isinstance(m, LayerScale)
+        ]
+        if not gammas:
+            log(f"  layer_scale={layer_scale:g} requested but the encoder has no LayerScale")
+        else:
+            with torch.no_grad():
+                for g in gammas:
+                    g.gamma.fill_(float(layer_scale))
+            log(f"  encoder LayerScale gamma set to {layer_scale:g} "
+                f"({len(gammas)} blocks) so the seeded blocks run at transfer strength")
     return len(remap)
 
 

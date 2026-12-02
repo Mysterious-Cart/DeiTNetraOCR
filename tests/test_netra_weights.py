@@ -142,3 +142,123 @@ def test_bilstm_loader_requires_enabled_module(tmp_path):
     with pytest.raises(SystemExit) as exc:
         load_bilstm_weights(off, path, print)
     assert "no BiLSTM" in str(exc.value)
+
+
+def test_adapt_patch_embed_folds_16_to_8_and_rgb_to_gray():
+    from deitnetra.train.weights import _adapt_patch_embed
+
+    w = torch.arange(4 * 3 * 16 * 16, dtype=torch.float32).reshape(4, 3, 16, 16)
+    out = _adapt_patch_embed(w, in_channels=1, patch_size=8)
+    assert out.shape == (4, 1, 8, 8)
+    gray = w.mean(dim=1, keepdim=True)
+    expected = gray.reshape(4, 1, 8, 2, 8, 2).mean(dim=(3, 5))
+    assert torch.allclose(out, expected)
+
+    # 1-channel source with the right patch size passes through untouched.
+    w1 = torch.randn(4, 1, 8, 8)
+    assert torch.allclose(_adapt_patch_embed(w1, 1, 8), w1)
+    # Cannot upsample a smaller kernel.
+    assert _adapt_patch_embed(torch.randn(4, 1, 8, 8), 1, 16) is None
+
+
+def test_deit_encoder_loads_stem_and_cropped_ffn(tmp_path):
+    cfg = ModelConfig(vocab_size=50, d_model=64, nhead=4,
+                      num_encoder_layers=2, dim_feedforward=128,
+                      patch_size=8, layer_scale_init=0.01)
+    dst = DeiTNetraOCR(cfg)
+    d = cfg.d_model
+    fake = {}
+    for i in range(2):
+        b = f"blocks.{i}."
+        fake[b + "attn.qkv.weight"] = torch.randn(3 * d, d)
+        fake[b + "attn.qkv.bias"] = torch.randn(3 * d)
+        fake[b + "attn.proj.weight"] = torch.randn(d, d)
+        fake[b + "attn.proj.bias"] = torch.randn(d)
+        fake[b + "norm1.weight"] = torch.randn(d)
+        fake[b + "norm1.bias"] = torch.randn(d)
+        fake[b + "norm2.weight"] = torch.randn(d)
+        fake[b + "norm2.bias"] = torch.randn(d)
+        fake[b + "mlp.fc1.weight"] = torch.randn(256, d)   # wider than ours
+        fake[b + "mlp.fc1.bias"] = torch.randn(256)
+        fake[b + "mlp.fc2.weight"] = torch.randn(d, 256)
+        fake[b + "mlp.fc2.bias"] = torch.randn(d)
+    fake["patch_embed.proj.weight"] = torch.randn(d, 3, 16, 16)
+    fake["patch_embed.proj.bias"] = torch.randn(d)
+    fake["norm.weight"] = torch.randn(d)
+    fake["norm.bias"] = torch.randn(d)
+    path = tmp_path / "deit_small.pth"
+    torch.save(fake, path)
+
+    msgs = []
+    n = load_encoder_weights(dst, path, msgs.append)
+    # 2 blocks x 12 tensors + final norm + stem weight/bias = 28
+    assert n == 28
+    assert any("stem=adapted" in m for m in msgs)
+    assert any("FFN cropped" in m for m in msgs)
+    sd = dst.state_dict()
+    expected_stem = fake["patch_embed.proj.weight"].mean(dim=1, keepdim=True)
+    expected_stem = expected_stem.reshape(d, 1, 8, 2, 8, 2).mean(dim=(3, 5))
+    assert torch.allclose(sd["patchify.proj.weight"], expected_stem, atol=1e-5)
+    assert torch.allclose(sd["patchify.proj.bias"], fake["patch_embed.proj.bias"])
+    l1 = sd["encoder.layers.layers.0.layer.linear1.weight"]
+    assert l1.shape == (128, d)
+    assert torch.allclose(l1, fake["blocks.0.mlp.fc1.weight"][:128])
+
+    # The adapted encoder still runs end to end.
+    img = torch.randn(1, 1, 32, 64)
+    tokens, mask = dst.encode_batch([img[0]])
+    assert tokens.shape[-1] == d
+
+
+def _fake_deit_ckpt(tmp_path, d, n_blocks, ffn=256):
+    fake = {}
+    for i in range(n_blocks):
+        b = f"blocks.{i}."
+        fake[b + "attn.qkv.weight"] = torch.randn(3 * d, d)
+        fake[b + "attn.qkv.bias"] = torch.randn(3 * d)
+        fake[b + "attn.proj.weight"] = torch.randn(d, d)
+        fake[b + "attn.proj.bias"] = torch.randn(d)
+        fake[b + "norm1.weight"] = torch.randn(d)
+        fake[b + "norm1.bias"] = torch.randn(d)
+        fake[b + "norm2.weight"] = torch.randn(d)
+        fake[b + "norm2.bias"] = torch.randn(d)
+        fake[b + "mlp.fc1.weight"] = torch.randn(ffn, d)
+        fake[b + "mlp.fc1.bias"] = torch.randn(ffn)
+        fake[b + "mlp.fc2.weight"] = torch.randn(d, ffn)
+        fake[b + "mlp.fc2.bias"] = torch.randn(d)
+    fake["patch_embed.proj.weight"] = torch.randn(d, 3, 16, 16)
+    fake["patch_embed.proj.bias"] = torch.randn(d)
+    fake["norm.weight"] = torch.randn(d)
+    fake["norm.bias"] = torch.randn(d)
+    path = tmp_path / "deit_small.pth"
+    torch.save(fake, path)
+    return path
+
+
+def test_encoder_seed_can_raise_layerscale_to_transfer_strength(tmp_path):
+    from deitnetra.model.layerscale import LayerScale
+
+    cfg = ModelConfig(vocab_size=50, d_model=32, nhead=4,
+                      num_encoder_layers=2, dim_feedforward=64,
+                      patch_size=8, layer_scale_init=0.01)
+    path = _fake_deit_ckpt(tmp_path, cfg.d_model, n_blocks=2)
+
+    # Default: the configured anti-collapse init survives the seed.
+    keep = DeiTNetraOCR(cfg)
+    msgs = []
+    load_encoder_weights(keep, path, msgs.append)
+    gammas = [m for m in keep.encoder.modules() if isinstance(m, LayerScale)]
+    assert gammas and all(torch.allclose(g.gamma, torch.full_like(g.gamma, 0.01))
+                          for g in gammas)
+    assert not any("LayerScale gamma" in m for m in msgs)
+
+    # layer_scale=1.0: every encoder block runs the pretrained weights at full strength.
+    full = DeiTNetraOCR(cfg)
+    msgs = []
+    load_encoder_weights(full, path, msgs.append, layer_scale=1.0)
+    gammas = [m for m in full.encoder.modules() if isinstance(m, LayerScale)]
+    assert gammas and all(torch.allclose(g.gamma, torch.ones_like(g.gamma)) for g in gammas)
+    assert any("LayerScale gamma set to 1" in m for m in msgs)
+    # The decoder's LayerScale must not be touched by an encoder-only seed.
+    dec_gammas = [m for m in full.decoder.modules() if isinstance(m, LayerScale)]
+    assert all(torch.allclose(g.gamma, torch.full_like(g.gamma, 0.01)) for g in dec_gammas)

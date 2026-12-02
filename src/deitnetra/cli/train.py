@@ -74,6 +74,10 @@ def parse_args() -> argparse.Namespace:
                         help="LayerScale init value (default: config; 0.0 disables LayerScale)")
     parser.add_argument("--init-encoder", default=None,
                         help="Path to a DeiT checkpoint to seed the encoder from")
+    parser.add_argument("--init-encoder-layer-scale", type=float, default=None,
+                        help="After seeding the encoder, set its LayerScale gamma "
+                             "(1.0 = pretrained blocks at full strength; default: keep "
+                             "the configured layer_scale_init, which damps them to 1%%)")
     parser.add_argument("--init-decoder", default=None,
                         help="Path to a Netra checkpoint to seed the decoder from")
     parser.add_argument("--init-bilstm", default=None,
@@ -381,7 +385,10 @@ def main() -> int:
         model = DeiTNetraOCR(config.model).to(device)
 
         if args.init_encoder:
-            load_encoder_weights(model, args.init_encoder, run_log.log)
+            load_encoder_weights(
+                model, args.init_encoder, run_log.log,
+                layer_scale=args.init_encoder_layer_scale,
+            )
         if args.init_netra:
             load_decoder_weights(model, args.init_netra, run_log.log)
             load_bilstm_weights(model, args.init_netra, run_log.log)

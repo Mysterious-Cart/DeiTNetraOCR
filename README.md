@@ -222,9 +222,18 @@ python -m deitnetra.cli.train ... \
   --bilstm
 ```
 
-- `--init-encoder` loads the first 6 DeiT-Small blocks plus the final norm (50 tensors).
-  Use the **distilled** checkpoint (`deit_small_distilled_patch16_224`); its
-  `cls_token`, `dist_token`, `pos_embed`, and both heads are excluded.
+- `--init-encoder` seeds the encoder from a DeiT-Small checkpoint: the first 6 blocks
+  (attention **and** MLP), the final norm, and the patch stem — 76 tensors, essentially
+  100% of the encoder. The stem is adapted, not dropped: DeiT's `3x16x16` RGB kernel is
+  averaged over colour and folded \(2\\times2\) into our `1x8x8` grayscale kernel, so the
+  pretrained low-level filters survive at 8×8 patch resolution. DeiT's MLP is 1536 wide
+  and ours is 1024, so the extra hidden units are cropped (the pretrained subspace is kept).
+  `cls_token`, `dist_token`, `pos_embed`, and the classification heads are excluded.
+- `--init-encoder-layer-scale 1.0` — the configured `layer_scale_init: 0.01` is an
+  anti-collapse value for training **from scratch**; it makes each block contribute only
+  1% of its output, which would damp the pretrained weights to nothing. Pass `1.0` to run
+  the seeded blocks at full transfer strength (standard for fine-tuning a pretrained ViT),
+  or a smaller value to keep some damping. Omit it to keep the configured init.
 - `--init-netra` loads the 40 decoder tensors and the 8 BiLSTM tensors from the same
   Netra checkpoint.
 - `--bilstm` enables the one-layer bidirectional context smoother.
