@@ -1,0 +1,86 @@
+# Full-data run: 1.24M Khmer lines, 10 epochs, 2x RTX 5060 Ti.
+# Same model/optimizer recipe as data/overfit500/config.yaml, with the staged
+# curriculum compressed to fit 10 epochs. The encoder is trained from scratch,
+# so the encoder-frozen stages must stay short: leaving them at the original
+# 2/12 epoch bounds would never unfreeze the encoder inside a 10-epoch run.
+model:
+  vocab_size: 2101
+  d_model: 384
+  nhead: 8
+  num_encoder_layers: 6
+  num_decoder_layers: 2
+  dim_feedforward: 1024
+  dropout: 0.1
+  patch_size: 8
+  stem_layers: 1
+  in_channels: 1
+  max_tokens_per_line: 2048
+  max_factor: 16
+  max_decode_len: 96
+  enc_d_model: 0
+  enc_layers: 0
+  mem_proj: true
+  use_bilstm: false
+  bilstm_layers: 1
+  pos_max_h: 64
+  pos_max_w: 2048
+  qk_norm: false
+  layer_scale_init: 0.01
+  pad_id: 0
+  sos_id: 2
+  eos_id: 3
+
+train:
+  epochs: 10
+  batch_tokens: 8192
+  max_batch_images: 64
+  base_lr: 0.0005
+  min_lr: 0.00005
+  warmup_epochs: 1
+  scheduler: "cosine"
+  grad_clip_norm: 1.0
+  weight_decay: 0.05
+  optimizer: "adamw"
+  decoder_lr_scale: 0.1
+  xattn_lr_scale: 0.1
+  # 1 epoch cross-attention bridge, 2 epochs decoder-only, then 7 epochs full.
+  stages:
+    - name: "bridge"
+      until_epoch: 1
+      encoder: "frozen"
+      decoder: "frozen"
+      cross_attn: 3.0e-4
+      warmup_frac: 1.0
+      decay_floor: 1.0
+    - name: "decoder"
+      until_epoch: 3
+      encoder: "frozen"
+      decoder: 5.0e-5
+      cross_attn: 1.0e-4
+      warmup_frac: 0.5
+      decay_floor: 0.3
+    - name: "full"
+      until_epoch: 0
+      encoder: 1.0e-5
+      decoder: 3.0e-5
+      cross_attn: 5.0e-5
+      warmup_frac: 0.05
+      decay_floor: 0.1
+  kd_weight: 0.0
+  kd_temp: 2.0
+  eos_weight: 1.0
+  teacher_dir: ""
+  log_every: 200
+  seed: 42
+  diagnostics: true
+  diag_samples: 2
+  dashboard: true
+  dashboard_port: 8766
+  dashboard_open: true
+
+data:
+  train_manifest: "D:/khmer-datasets/filtered-1p5m/train_1p24m.tsv"
+  dev_manifest: "data/dev_real_240.tsv"
+
+tokenizer:
+  char2idx_json: "data/netra/char2idx_cluster.json"

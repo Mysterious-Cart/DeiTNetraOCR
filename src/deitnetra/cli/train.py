@@ -14,7 +14,7 @@ import torch
 import yaml
 
 from ..config import Config
-from ..data.batching import build_dataloader
+from ..data.batching import build_dataloader, read_sizes_cached
 from ..data.manifest import read_manifest
 from ..distill.teacher import TeacherLogits
 from ..model.model import DeiTNetraOCR
@@ -37,6 +37,7 @@ from ..train.control import (
 )
 from ..train.evaluate import evaluate_teacher_forced, evaluate_greedy
 from ..train.loop import train_one_epoch
+from ..train.replica import build_replicas, replica_drift, train_one_epoch_replicas
 from ..train.runlog import RunLogger
 from ..train.schedule import (
     get_lr_schedule,
@@ -72,6 +73,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--enc-d-model", type=int, default=None,
                         help="Encoder dimension (default: config; 0 = same as d_model)")
     parser.add_argument("--device", default="cpu", help="Device to use")
+    parser.add_argument("--multi-gpu", type=int, default=0,
+                        help="Number of GPUs to train on with replicated models "
+                             "(0 = single device; 2 = one replica per GPU)")
+    parser.add_argument("--num-workers", type=int, default=None,
+                        help="DataLoader worker processes (default: 0)")
     parser.add_argument("--lr", type=float, default=None,
                         help="Base learning rate (default: config)")
     parser.add_argument("--max-steps", type=int, default=0, help="Max steps per epoch (0=all)")
@@ -365,7 +371,17 @@ def main() -> int:
         config = _apply_cli_overrides(Config.from_dict(config_dict), args)
         _seed_everything(config.train.seed)
 
-        device = torch.device(args.device)
+        if args.multi_gpu > 0:
+            if not torch.cuda.is_available():
+                raise RuntimeError("--multi-gpu needs CUDA")
+            if args.multi_gpu > torch.cuda.device_count():
+                raise RuntimeError(
+                    f"--multi-gpu {args.multi_gpu} but only "
+                    f"{torch.cuda.device_count()} CUDA device(s) visible"
+                )
+            device = torch.device("cuda:0")
+        else:
+            device = torch.device(args.device)
         use_bf16 = device.type == "cuda"
         run_log.event(
             "run_start",
@@ -493,20 +509,35 @@ def main() -> int:
             overrides_lr = default_lr
 
         run_log.log("Creating data loaders...")
-        train_loader = build_dataloader(
-            train_samples,
-            config.train.batch_tokens,
-            config.train.max_batch_images,
-            config.model.patch_size,
-            config.model.max_tokens_per_line,
-            tokenizer,
-            config.model.max_decode_len,
-            num_workers=0,  # CPU/Windows compatibility
-            shuffle=True,
-            seed=config.train.seed,
-            max_factor=config.model.max_factor,
-            nhead=config.model.nhead,
+        workers = args.num_workers if args.num_workers is not None else 0
+        sizes = read_sizes_cached(
+            train_samples, Path(str(train_manifest) + ".sizes.tsv")
         )
+        if args.multi_gpu > 1:
+            shards = [train_samples[i :: args.multi_gpu] for i in range(args.multi_gpu)]
+            size_shards = [sizes[i :: args.multi_gpu] for i in range(args.multi_gpu)]
+        else:
+            shards = [train_samples]
+            size_shards = [sizes]
+        train_loaders = [
+            build_dataloader(
+                shard,
+                config.train.batch_tokens,
+                config.train.max_batch_images,
+                config.model.patch_size,
+                config.model.max_tokens_per_line,
+                tokenizer,
+                config.model.max_decode_len,
+                num_workers=workers,
+                shuffle=True,
+                seed=config.train.seed + index,
+                max_factor=config.model.max_factor,
+                nhead=config.model.nhead,
+                sizes=size_shards[index],
+            )
+            for index, shard in enumerate(shards)
+        ]
+        train_loader = train_loaders[0]
         dev_loader = build_dataloader(
             dev_samples,
             config.train.batch_tokens,
@@ -532,38 +563,43 @@ def main() -> int:
         decoder_scale = decoder_lr / pixel_lr if pixel_lr else 1.0
         xattn_scale = xattn_lr / pixel_lr if pixel_lr else 1.0
 
-        pixel_params = []
-        decoder_params = []
-        cross_attn_params = []
-        for name, param in model.named_parameters():
-            # Freezing is decided per stage, so every tensor stays in an optimizer
-            # group even when it is frozen right now; a frozen tensor simply has no
-            # gradient and Adam leaves it alone until a later stage unfreezes it.
-            if "decoder" in name:
-                if "multihead_attn" in name:
-                    cross_attn_params.append(param)
-                else:
-                    decoder_params.append(param)
-            else:
-                pixel_params.append(param)
-
-        param_groups = [
-            {"params": pixel_params, "lr": pixel_lr, "lr_scale": 1.0, "name": "pixel"},
-            {"params": decoder_params, "lr": decoder_lr, "lr_scale": decoder_scale,
-             "name": "decoder"},
-            {"params": cross_attn_params, "lr": xattn_lr, "lr_scale": xattn_scale,
-             "name": "cross-attn"},
-        ]
-        run_log.log("  lr groups: pixel %.1e (%d tensors) | decoder %.1e (%d) | cross-attn %.1e (%d)"
-                    % (pixel_lr, len(pixel_params),
-                       decoder_lr, len(decoder_params),
-                       xattn_lr, len(cross_attn_params)))
         optimizer_cls = (
             torch.optim.AdamW
             if str(getattr(config.train, "optimizer", "adam")).lower() == "adamw"
             else torch.optim.Adam
         )
-        optimizer = optimizer_cls(param_groups, weight_decay=config.train.weight_decay)
+
+        def make_optimizer(target_model):
+            """Build the three-group optimizer for ``target_model``."""
+            pixel_params = []
+            decoder_params = []
+            cross_attn_params = []
+            for name, param in target_model.named_parameters():
+                # Freezing is decided per stage, so every tensor stays in an
+                # optimizer group even when it is frozen right now; a frozen
+                # tensor simply has no gradient and Adam leaves it alone until a
+                # later stage unfreezes it.
+                if "decoder" in name:
+                    if "multihead_attn" in name:
+                        cross_attn_params.append(param)
+                    else:
+                        decoder_params.append(param)
+                else:
+                    pixel_params.append(param)
+            groups = [
+                {"params": pixel_params, "lr": pixel_lr, "lr_scale": 1.0, "name": "pixel"},
+                {"params": decoder_params, "lr": decoder_lr, "lr_scale": decoder_scale,
+                 "name": "decoder"},
+                {"params": cross_attn_params, "lr": xattn_lr, "lr_scale": xattn_scale,
+                 "name": "cross-attn"},
+            ]
+            return optimizer_cls(groups, weight_decay=config.train.weight_decay)
+
+        optimizer = make_optimizer(model)
+        run_log.log("  lr groups: pixel %.1e (%d tensors) | decoder %.1e (%d) | cross-attn %.1e (%d)"
+                    % (pixel_lr, len(optimizer.param_groups[0]["params"]),
+                       decoder_lr, len(optimizer.param_groups[1]["params"]),
+                       xattn_lr, len(optimizer.param_groups[2]["params"])))
         if optimizer_cls is torch.optim.AdamW and config.train.weight_decay > 0.0:
             run_log.log(f"  optimizer: AdamW, weight_decay={config.train.weight_decay:g}")
         # load_state_dict replaces param groups with the checkpoint's, including
@@ -608,6 +644,27 @@ def main() -> int:
             run_log.event("status", state="completed", message="already complete")
             return 0
 
+        replica_models = [model]
+        replica_optimizers = [optimizer]
+        replica_devices = [device]
+        if args.multi_gpu > 1:
+            if config.train.kd_weight > 0.0:
+                raise ValueError("--multi-gpu does not support knowledge distillation yet")
+            replica_devices = [
+                torch.device(f"cuda:{index}") for index in range(args.multi_gpu)
+            ]
+            replica_models, replica_optimizers = build_replicas(
+                model, optimizer, replica_devices, make_optimizer
+            )
+            run_log.log(
+                "Multi-GPU: %d replicas on %s"
+                % (len(replica_devices), ", ".join(str(d) for d in replica_devices))
+            )
+            run_log.event(
+                "multi_gpu", replicas=len(replica_devices),
+                devices=[str(d) for d in replica_devices],
+            )
+
         stages = normalize_stages(config.train.stages, config.train.epochs)
         if stages:
             run_log.log("  stage curriculum:")
@@ -641,15 +698,23 @@ def main() -> int:
                     break
             current_epoch = epoch
 
-            if hasattr(train_loader.batch_sampler, "set_epoch"):
-                train_loader.batch_sampler.set_epoch(epoch)
+            for loader in train_loaders:
+                if hasattr(loader.batch_sampler, "set_epoch"):
+                    loader.batch_sampler.set_epoch(epoch)
 
             if stages:
                 stage = stage_for_epoch(stages, epoch) or stages[-1]
-                frozen = _apply_stage_trainability(model, optimizer, stage)
+                frozen = _apply_stage_trainability(
+                    replica_models[0], replica_optimizers[0], stage
+                )
+                for replica_model, replica_optimizer in zip(
+                    replica_models[1:], replica_optimizers[1:]
+                ):
+                    _apply_stage_trainability(replica_model, replica_optimizer, stage)
                 lrs = staged_group_lrs(stage, epoch, optimizer.param_groups)
-                for group, group_lr in zip(optimizer.param_groups, lrs):
-                    group["lr"] = group_lr
+                for replica_optimizer in replica_optimizers:
+                    for group, group_lr in zip(replica_optimizer.param_groups, lrs):
+                        group["lr"] = group_lr
                 run_log.event("epoch_start", epoch=epoch, lr=lrs, stage=stage["name"])
                 frozen_note = f", frozen={','.join(frozen)}" if frozen else ""
                 run_log.log(
@@ -663,8 +728,9 @@ def main() -> int:
                     lr, optimizer.param_groups, epoch,
                     head_warmup_epochs=config.train.head_warmup_epochs,
                 )
-                for group, group_lr in zip(optimizer.param_groups, lrs):
-                    group["lr"] = group_lr
+                for replica_optimizer in replica_optimizers:
+                    for group, group_lr in zip(replica_optimizer.param_groups, lrs):
+                        group["lr"] = group_lr
                 run_log.event("epoch_start", epoch=epoch, lr=lrs)
                 warm = head_warmup_factor(epoch, config.train.head_warmup_epochs)
                 warm_note = (f" (head warmup {warm:.0%})" if warm < 1.0 else "")
@@ -673,28 +739,53 @@ def main() -> int:
             epoch_started = time.time()
             start_time = time.time()
             try:
-                train_loss, train_targets, grad_norm, steps = train_one_epoch(
-                    model,
-                    train_loader,
-                    optimizer,
-                    device,
-                    use_bf16,
-                    max_steps=args.max_steps,
-                    grad_clip_norm=config.train.grad_clip_norm,
-                    kd_weight=config.train.kd_weight,
-                    kd_temp=config.train.kd_temp,
-                    eos_weight=config.train.eos_weight,
-                    teacher=teacher,
-                    log_every=config.train.log_every,
-                    logger=run_log,
-                    epoch=epoch,
-                    control=control,
-                )
+                if len(replica_models) > 1:
+                    train_loss, train_targets, grad_norm, steps = train_one_epoch_replicas(
+                        replica_models,
+                        replica_optimizers,
+                        train_loaders,
+                        replica_devices,
+                        grad_clip_norm=config.train.grad_clip_norm,
+                        log_every=config.train.log_every,
+                        max_steps=args.max_steps,
+                        logger=run_log,
+                        epoch=epoch,
+                        control=control,
+                    )
+                else:
+                    train_loss, train_targets, grad_norm, steps = train_one_epoch(
+                        model,
+                        train_loader,
+                        optimizer,
+                        device,
+                        use_bf16,
+                        max_steps=args.max_steps,
+                        grad_clip_norm=config.train.grad_clip_norm,
+                        kd_weight=config.train.kd_weight,
+                        kd_temp=config.train.kd_temp,
+                        eos_weight=config.train.eos_weight,
+                        teacher=teacher,
+                        log_every=config.train.log_every,
+                        logger=run_log,
+                        epoch=epoch,
+                        control=control,
+                    )
             except TrainingStopped as stop:
                 stop_request = stop
                 break
             global_step += steps
             train_time = time.time() - start_time
+
+            if len(replica_models) > 1:
+                drift = replica_drift(replica_models)
+                run_log.event("replica_drift", epoch=epoch, max_abs=drift,
+                              replicas=len(replica_models))
+                if drift > 1e-6:
+                    run_log.log(f"  WARNING: replica weight drift {drift:.3e} exceeds 1e-6")
+                    # Re-sync so evaluation and every later epoch start from the
+                    # master's exact weights rather than a diverged replica.
+                    for replica_model in replica_models[1:]:
+                        replica_model.load_state_dict(model.state_dict())
 
             dev_cer = evaluate_teacher_forced(model, dev_loader, tokenizer, device, use_bf16)
             greedy_cer = evaluate_greedy(model, dev_loader, tokenizer, device, use_bf16)

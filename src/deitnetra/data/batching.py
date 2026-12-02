@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+from pathlib import Path
 from typing import Any
 
 from torch.utils.data import DataLoader
@@ -48,6 +50,77 @@ class AttentionCappedBatches:
                 yield batch[k : k + max_b]
 
 
+def _image_size(path: str) -> tuple[int, int]:
+    """Read one image's (height, width), falling back to a nominal line size."""
+    from PIL import Image
+
+    try:
+        with Image.open(path) as img:
+            return img.height, img.width
+    except Exception:
+        return 48, 256
+
+
+def read_sizes_cached(
+    samples: list[Any],
+    cache_path: str | Path,
+    threads: int = 8,
+) -> list[tuple[int, int]]:
+    """Return per-sample image sizes, caching them beside the manifest.
+
+    Opening 1.24M images costs about an hour on a cold Windows volume, and the
+    trainer re-reads every manifest on each start, so the result is persisted as
+    ``path<TAB>height<TAB>width`` lines. Only paths missing from the cache are
+    opened, and those reads run on a small thread pool (the cost is file-system
+    latency, not CPU).
+
+    Args:
+        samples: Manifest samples with an ``image_path`` attribute.
+        cache_path: Cache file to read and extend.
+        threads: Parallel readers used for cache misses.
+
+    Returns:
+        One ``(height, width)`` pair per sample, in input order.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    cached: dict[str, tuple[int, int]] = {}
+    cache = Path(cache_path)
+    if cache.exists():
+        with cache.open("r", encoding="utf-8", newline="") as handle:
+            for line in handle:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) == 3:
+                    try:
+                        cached[parts[0]] = (int(parts[1]), int(parts[2]))
+                    except ValueError:
+                        continue
+
+    paths = [str(sample.image_path) for sample in samples]
+    missing = [path for path in paths if path not in cached]
+    if missing:
+        # Chunk the work: ``ThreadPoolExecutor.map`` with one future per image
+        # would queue 1.24M futures and choke on its own bookkeeping.
+        chunk_size = 1024
+        chunks = [
+            missing[start : start + chunk_size]
+            for start in range(0, len(missing), chunk_size)
+        ]
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            for chunk, sizes_chunk in zip(
+                chunks, pool.map(lambda chunk: [_image_size(p) for p in chunk], chunks)
+            ):
+                cached.update(zip(chunk, sizes_chunk))
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        temp = cache.with_suffix(cache.suffix + ".tmp")
+        with temp.open("w", encoding="utf-8", newline="") as handle:
+            for path, (height, width) in cached.items():
+                handle.write(f"{path}\t{height}\t{width}\n")
+        temp.replace(cache)
+
+    return [cached[path] for path in paths]
+
+
 def build_dataloader(
     samples: list[Any],
     batch_tokens: int,
@@ -63,6 +136,8 @@ def build_dataloader(
     std: float = 0.5,
     max_factor: int = 8,
     nhead: int = 8,
+    attention_cap: int = 2 ** 27,
+    sizes: list[tuple[int, int]] | None = None,
 ) -> DataLoader:
     """Build a DataLoader with token-budget batching.
     
@@ -81,6 +156,8 @@ def build_dataloader(
         std: Normalization std.
         max_factor: Largest width merge factor for token accounting.
         nhead: Attention heads, used for the attention-cap batch size.
+        attention_cap: Max B*heads*T^2 attention elements per sub-batch.
+        sizes: Pre-resolved (height, width) per sample; read from disk when None.
         
     Returns:
         DataLoader instance.
@@ -88,17 +165,8 @@ def build_dataloader(
     from .dataset import LineDataset
     from .collate import TokenBudgetBatchSampler, collate_fn
     
-    # Get image sizes for token calculation
-    sizes = []
-    from PIL import Image
-    
-    for sample in samples:
-        try:
-            with Image.open(sample.image_path) as img:
-                sizes.append((img.height, img.width))
-        except Exception:
-            # Use default size if image can't be loaded
-            sizes.append((48, 256))
+    if sizes is None:
+        sizes = [_image_size(str(sample.image_path)) for sample in samples]
     
     dataset = LineDataset(samples, mean=mean, std=std)
     sampler = TokenBudgetBatchSampler(
@@ -116,14 +184,14 @@ def build_dataloader(
     batch_sampler = AttentionCappedBatches(
         sampler, 
         [tokens_per_sample(h, w, patch_size, choose_downsample_factor(h, w, patch_size, max_tokens, max_factor)) for h, w in sizes],
-        2 ** 27,  # Default attention cap
+        attention_cap,
         nhead,
     )
     
     loader = DataLoader(
         dataset,
         batch_sampler=batch_sampler,
-        collate_fn=lambda batch: collate_fn(batch, tokenizer, max_len),
+        collate_fn=functools.partial(collate_fn, tokenizer=tokenizer, max_len=max_len),
         num_workers=num_workers,
         persistent_workers=num_workers > 0,
     )
