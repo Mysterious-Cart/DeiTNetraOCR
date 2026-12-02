@@ -142,6 +142,36 @@ def test_artifacts_reject_traversal(run_dir: Path) -> None:
         server.stop()
 
 
+def test_identity_route(run_dir: Path) -> None:
+    server = DashboardServer(run_dir, port=0)
+    try:
+        base = server.start()
+        status, body = _get(base + "api/identity")
+        assert status == 200
+        assert json.loads(body)["run_dir"] == str(run_dir.resolve())
+    finally:
+        server.stop()
+
+
+def test_conflicting_listener_falls_back_to_free_port(run_dir: Path, tmp_path: Path) -> None:
+    """A squatter on the configured port must not silently steal our traffic."""
+    other = tmp_path / "other"
+    (other / "logs").mkdir(parents=True)
+    (other / "logs" / "events.jsonl").write_text("", encoding="utf-8")
+    squatter = DashboardServer(other, port=0)
+    squatter.start()
+    try:
+        server = DashboardServer(run_dir, port=squatter.port)
+        base = server.start()
+        assert server.note
+        assert server.port != squatter.port
+        status, body = _get(base + "api/identity")
+        assert json.loads(body)["run_dir"] == str(run_dir.resolve())
+    finally:
+        server.stop()
+        squatter.stop()
+
+
 def test_stop_is_idempotent(run_dir: Path) -> None:
     server = DashboardServer(run_dir, port=0)
     server.start()

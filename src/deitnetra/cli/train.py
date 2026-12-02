@@ -215,6 +215,8 @@ def main() -> int:
                 url = dashboard.start(background=True)
                 run_log.log(f"Dashboard: {url}")
                 run_log.event("dashboard", url=url)
+                if dashboard.note:
+                    run_log.log(f"Dashboard: {dashboard.note}")
                 if config.train.dashboard_open:
                     import webbrowser
                     webbrowser.open(url)

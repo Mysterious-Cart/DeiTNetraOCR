@@ -5,6 +5,7 @@ Routes
 ``GET /``                 self-contained ``static/index.html``
 ``GET /static/<file>``    ``app.js`` / ``style.css`` and friends
 ``GET /api/state``        ``{"events": [...], "files": [...]}`` snapshot
+``GET /api/identity``     ``{"run_dir": ..., "server": ...}`` (binding check)
 ``GET /events``           Server-Sent Events tail of ``logs/events.jsonl``
 ``GET /artifacts/<rel>``  files under the run directory only
 
@@ -20,6 +21,8 @@ import json
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -119,6 +122,7 @@ class DashboardServer:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
+        self.note: str | None = None
 
     @property
     def url(self) -> str:
@@ -140,36 +144,51 @@ class DashboardServer:
         thread) until :meth:`stop` is invoked, then returns the URL.
         """
         with self._lock:
+            self.note = None
             if self._httpd is None:
                 self._stop_event.clear()
-                httpd = _DashboardHTTPServer((self.host, self.port), _DashboardHandler)
-                httpd.run_dir = self.run_dir
-                httpd.stop_event = self._stop_event
-                httpd.daemon_threads = True
-                self._httpd = httpd
-                self.port = int(httpd.server_address[1])
-                thread = threading.Thread(
-                    target=httpd.serve_forever,
-                    kwargs={"poll_interval": 0.1},
-                    name="deitnetra-dashboard",
-                    daemon=True,
-                )
-                self._thread = thread
-                thread.start()
+                self._bind(self.port)
+                if not self._probes_ourself():
+                    # Windows' SO_REUSEADDR lets a second process bind an
+                    # already-listening port and the kernel routes traffic to
+                    # the first listener - our dashboard would go dark.
+                    self.note = (
+                        f"port {self.port} is already serving another run; "
+                        "dashboard moved to an OS-assigned port"
+                    )
+                    self._teardown()
+                    self._stop_event.clear()
+                    self._bind(0)
         if not background:
             thread = self._thread
             if thread is not None:
                 thread.join()
         return self.url
 
-    def stop(self) -> None:
-        """Stop serving and release the port.  Safe to call more than once."""
-        with self._lock:
-            httpd = self._httpd
-            thread = self._thread
-            self._httpd = None
-            self._thread = None
-            self._stop_event.set()
+    def _bind(self, port: int) -> None:
+        """Bind ``port`` (0 = OS-assigned) and start the serving thread."""
+        httpd = _DashboardHTTPServer((self.host, int(port)), _DashboardHandler)
+        httpd.run_dir = self.run_dir
+        httpd.stop_event = self._stop_event
+        httpd.daemon_threads = True
+        self._httpd = httpd
+        self.port = int(httpd.server_address[1])
+        thread = threading.Thread(
+            target=httpd.serve_forever,
+            kwargs={"poll_interval": 0.1},
+            name="deitnetra-dashboard",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+
+    def _teardown(self) -> None:
+        """Stop serving and release the port. Caller must hold ``_lock``."""
+        httpd = self._httpd
+        thread = self._thread
+        self._httpd = None
+        self._thread = None
+        self._stop_event.set()
 
         if httpd is not None:
             try:
@@ -186,6 +205,33 @@ class DashboardServer:
             and thread.is_alive()
         ):
             thread.join(timeout=5.0)
+
+    def _probes_ourself(self, attempts: int = 10, delay: float = 0.15) -> bool:
+        """Return True only if *this* server owns the bound port.
+
+        Verified through ``/api/identity``: connection errors mean the serving
+        thread is not ready yet (retry); a foreign answer means another
+        process answered on our port (definitive mismatch).
+        """
+        url = self.url + "api/identity"
+        for _ in range(attempts):
+            try:
+                with urllib.request.urlopen(url, timeout=2.0) as response:
+                    payload = json.loads(response.read())
+            except (urllib.error.URLError, OSError):
+                time.sleep(delay)
+                continue
+            except ValueError:  # non-JSON: a non-dashboard server answered
+                return False
+            if payload.get("run_dir") == str(self.run_dir):
+                return True
+            return False
+        return False
+
+    def stop(self) -> None:
+        """Stop serving and release the port.  Safe to call more than once."""
+        with self._lock:
+            self._teardown()
 
 
 class _DashboardHTTPServer(ThreadingHTTPServer):
@@ -227,6 +273,8 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self._serve_static(unquote(path[len("/static/"):]))
         elif path == "/api/state":
             self._serve_state()
+        elif path == "/api/identity":
+            self._serve_identity()
         elif path == "/events":
             self._serve_events(parts.query)
         elif path.startswith("/artifacts/"):
@@ -308,6 +356,10 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             "files": _attention_files(run_dir),
         }
         self._respond_json(payload)
+
+    def _serve_identity(self) -> None:
+        run_dir: Path = self.server.run_dir  # type: ignore[attr-defined]
+        self._respond_json({"run_dir": str(run_dir), "server": self.server_version})
 
     # -- Server-Sent Events ----------------------------------------------
 
