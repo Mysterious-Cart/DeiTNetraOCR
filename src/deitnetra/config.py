@@ -103,7 +103,6 @@ class ModelConfig:
     pad_id: int = 0
     sos_id: int = 2
     eos_id: int = 3
-    unk_id: int = 1
 
 
 @dataclass
@@ -117,6 +116,9 @@ class TrainConfig:
     warmup_epochs: int = 1
     scheduler: str = "cosine"  # "cosine", "linear", "constant"
     grad_clip_norm: float = 1.0
+    weight_decay: float = 0.0
+    decoder_lr_scale: float = 0.1
+    xattn_lr_scale: float = 0.1
     seed: int = 42
     diagnostics: bool = True
     diag_samples: int = 3
@@ -158,7 +160,7 @@ class Config:
                 "stem_layers", "in_channels", "max_tokens_per_line",
                 "max_factor", "max_decode_len", "enc_d_model", "enc_layers",
                 "bilstm_layers", "pos_max_h", "pos_max_w", "pad_id", "sos_id",
-                "eos_id", "unk_id",
+                "eos_id",
             ),
             float_fields=("dropout", "layer_scale_init"),
             bool_fields=("mem_proj", "use_bilstm", "qk_norm"),
@@ -171,7 +173,10 @@ class Config:
                 "epochs", "batch_tokens", "max_batch_images", "warmup_epochs",
                 "seed", "diag_samples", "dashboard_port",
             ),
-            float_fields=("base_lr", "min_lr", "grad_clip_norm"),
+            float_fields=(
+                "base_lr", "min_lr", "grad_clip_norm", "weight_decay",
+                "decoder_lr_scale", "xattn_lr_scale",
+            ),
             bool_fields=("diagnostics", "dashboard", "dashboard_open"),
         )
 

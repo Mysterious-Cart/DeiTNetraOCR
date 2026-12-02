@@ -72,6 +72,8 @@ def main() -> int:
         num_workers=0,  # For CPU compatibility
         shuffle=False,
         seed=config.train.seed,
+        max_factor=config.model.max_factor,
+        nhead=config.model.nhead,
     )
     
     # Evaluate

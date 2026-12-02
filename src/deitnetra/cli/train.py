@@ -40,20 +40,27 @@ def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
     parser = argparse.ArgumentParser(description="Train DeiTNetraOCR")
     parser.add_argument("--config", default="configs/base.yaml", help="Config file")
-    parser.add_argument("--train-manifest", required=True, help="Training manifest")
-    parser.add_argument("--dev-manifest", required=True, help="Development manifest")
+    parser.add_argument("--train-manifest", default=None,
+                        help="Training manifest (default: config data.train_manifest)")
+    parser.add_argument("--dev-manifest", default=None,
+                        help="Development manifest (default: config data.dev_manifest)")
     parser.add_argument("--out-dir", default="artifacts", help="Output directory")
     parser.add_argument("--epochs", type=int, default=None,
                         help="Number of epochs (default: config, or the resumed run's target)")
-    parser.add_argument("--batch-tokens", type=int, default=8192, help="Batch token budget")
-    parser.add_argument("--max-images", type=int, default=4, help="Max images per batch")
-    parser.add_argument("--enc-d-model", type=int, default=384, help="Encoder dimension")
+    parser.add_argument("--batch-tokens", type=int, default=None,
+                        help="Batch token budget (default: config)")
+    parser.add_argument("--max-images", type=int, default=None,
+                        help="Max images per batch (default: config)")
+    parser.add_argument("--enc-d-model", type=int, default=None,
+                        help="Encoder dimension (default: config; 0 = same as d_model)")
     parser.add_argument("--device", default="cpu", help="Device to use")
-    parser.add_argument("--lr", type=float, default=5e-4, help="Learning rate")
+    parser.add_argument("--lr", type=float, default=None,
+                        help="Base learning rate (default: config)")
     parser.add_argument("--max-steps", type=int, default=0, help="Max steps per epoch (0=all)")
-    parser.add_argument("--max-tokens-per-line", type=int, default=0, help="Max tokens per line (0=keep config)")
-    parser.add_argument("--layer-scale-init", type=float, default=0.01,
-                        help="LayerScale init value (default 0.01; 0.0 disables LayerScale)")
+    parser.add_argument("--max-tokens-per-line", type=int, default=None,
+                        help="Max tokens per line (default: config)")
+    parser.add_argument("--layer-scale-init", type=float, default=None,
+                        help="LayerScale init value (default: config; 0.0 disables LayerScale)")
     parser.add_argument("--init-encoder", default=None,
                         help="Path to a DeiT checkpoint to seed the encoder from")
     parser.add_argument("--init-decoder", default=None,
@@ -68,11 +75,12 @@ def parse_args() -> argparse.Namespace:
                         help="0=keep config, 1=single strided patch conv, 3=3-layer conv stem "
                              "(CNN inductive bias: locality + weight sharing before attention)")
     parser.add_argument("--qk-norm", action="store_true", help="per-head q/k LayerNorm on decoder attention")
-    parser.add_argument("--decoder-lr-scale", type=float, default=0.1,
-                        help="decoder LR as a multiple of base_lr. Use >1 (e.g. 8.0) for a "
-                             "freshly initialised decoder that must learn from scratch.")
-    parser.add_argument("--xattn-lr-scale", type=float, default=0.1,
-                        help="cross-attention LR as a further multiple of the decoder LR")
+    parser.add_argument("--decoder-lr-scale", type=float, default=None,
+                        help="decoder LR as a multiple of base_lr (default: config). Use >1 "
+                             "(e.g. 8.0) for a freshly initialised decoder that must learn from scratch.")
+    parser.add_argument("--xattn-lr-scale", type=float, default=None,
+                        help="cross-attention LR as a further multiple of the decoder LR "
+                             "(default: config)")
     parser.add_argument("--resume", default=None,
                         help="Resume from 'auto' (<out-dir>/last.pth) or a checkpoint path")
     parser.add_argument("--no-dashboard", action="store_true", default=None,
@@ -97,14 +105,18 @@ def _apply_cli_overrides(config: Config, args: argparse.Namespace) -> Config:
     """
     if args.epochs is not None:
         config.train.epochs = args.epochs
-    config.train.batch_tokens = args.batch_tokens
-    config.train.max_batch_images = args.max_images
-    config.train.base_lr = args.lr
-    config.model.enc_d_model = args.enc_d_model
+    if args.batch_tokens is not None:
+        config.train.batch_tokens = args.batch_tokens
+    if args.max_images is not None:
+        config.train.max_batch_images = args.max_images
+    if args.lr is not None:
+        config.train.base_lr = args.lr
+    if args.enc_d_model is not None:
+        config.model.enc_d_model = args.enc_d_model
 
-    if args.max_tokens_per_line > 0:
+    if args.max_tokens_per_line is not None:
         config.model.max_tokens_per_line = args.max_tokens_per_line
-    if args.layer_scale_init > 0.0:
+    if args.layer_scale_init is not None:
         config.model.layer_scale_init = args.layer_scale_init
     if args.stem_layers > 0:
         config.model.stem_layers = args.stem_layers
@@ -112,6 +124,10 @@ def _apply_cli_overrides(config: Config, args: argparse.Namespace) -> Config:
         config.model.qk_norm = True
     if args.bilstm or args.init_netra or args.init_bilstm:
         config.model.use_bilstm = True
+    if args.decoder_lr_scale is not None:
+        config.train.decoder_lr_scale = args.decoder_lr_scale
+    if args.xattn_lr_scale is not None:
+        config.train.xattn_lr_scale = args.xattn_lr_scale
     if args.no_dashboard is not None:
         config.train.dashboard = not args.no_dashboard
     if args.dashboard_port is not None:
@@ -123,6 +139,19 @@ def _apply_cli_overrides(config: Config, args: argparse.Namespace) -> Config:
     if args.diag_samples is not None:
         config.train.diag_samples = args.diag_samples
     return config
+
+
+def _seed_everything(seed: int) -> None:
+    """Seed python, numpy and torch so init and shuffling are reproducible."""
+    import random
+
+    import numpy as np
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
 
 
 def main() -> int:
@@ -138,6 +167,7 @@ def main() -> int:
         with open(args.config, "r", encoding="utf-8") as f:
             config_dict = yaml.safe_load(f)
         config = _apply_cli_overrides(Config.from_dict(config_dict), args)
+        _seed_everything(config.train.seed)
 
         device = torch.device(args.device)
         use_bf16 = device.type == "cuda"
@@ -170,8 +200,10 @@ def main() -> int:
                 run_log.log(f"Dashboard unavailable: {exc}")
 
         run_log.log("Loading data...")
-        train_samples = read_manifest(args.train_manifest)
-        dev_samples = read_manifest(args.dev_manifest)
+        train_manifest = args.train_manifest or config.data.train_manifest
+        dev_manifest = args.dev_manifest or config.data.dev_manifest
+        train_samples = read_manifest(train_manifest)
+        dev_samples = read_manifest(dev_manifest)
 
         tokenizer = SimpleTokenizer(config.tokenizer.char2idx_json)
 
@@ -205,6 +237,7 @@ def main() -> int:
             shuffle=True,
             seed=config.train.seed,
             max_factor=config.model.max_factor,
+            nhead=config.model.nhead,
         )
         dev_loader = build_dataloader(
             dev_samples,
@@ -218,6 +251,7 @@ def main() -> int:
             shuffle=False,
             seed=config.train.seed,
             max_factor=config.model.max_factor,
+            nhead=config.model.nhead,
         )
 
         run_log.log("Creating optimizer...")
@@ -238,18 +272,18 @@ def main() -> int:
 
         param_groups = [
             {"params": pixel_params, "lr": base_lr, "lr_scale": 1.0},
-            {"params": decoder_params, "lr": base_lr * args.decoder_lr_scale,
-             "lr_scale": args.decoder_lr_scale},
+            {"params": decoder_params, "lr": base_lr * config.train.decoder_lr_scale,
+             "lr_scale": config.train.decoder_lr_scale},
             {"params": cross_attn_params,
-             "lr": base_lr * args.decoder_lr_scale * args.xattn_lr_scale,
-             "lr_scale": args.decoder_lr_scale * args.xattn_lr_scale},
+             "lr": base_lr * config.train.decoder_lr_scale * config.train.xattn_lr_scale,
+             "lr_scale": config.train.decoder_lr_scale * config.train.xattn_lr_scale},
         ]
         run_log.log("  lr groups: pixel %.1e (%d tensors) | decoder %.1e (%d) | cross-attn %.1e (%d)"
                     % (base_lr, len(pixel_params),
-                       base_lr * args.decoder_lr_scale, len(decoder_params),
-                       base_lr * args.decoder_lr_scale * args.xattn_lr_scale,
+                       base_lr * config.train.decoder_lr_scale, len(decoder_params),
+                       base_lr * config.train.decoder_lr_scale * config.train.xattn_lr_scale,
                        len(cross_attn_params)))
-        optimizer = torch.optim.Adam(param_groups, weight_decay=0.0)
+        optimizer = torch.optim.Adam(param_groups, weight_decay=config.train.weight_decay)
         lr_fn = get_lr_schedule(config.train.scheduler)
 
         start_epoch = 0

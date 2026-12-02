@@ -11,6 +11,7 @@ def cross_entropy_loss(
     targets: torch.Tensor,
     pad_id: int = 0,
     eos_weight: float = 1.0,
+    eos_id: int = 3,
 ) -> torch.Tensor:
     """Cross-entropy loss with optional EOS weighting.
     
@@ -19,6 +20,7 @@ def cross_entropy_loss(
         targets: (B, T) target tokens.
         pad_id: Padding token ID.
         eos_weight: Weight for EOS token.
+        eos_id: End-of-sequence token ID.
         
     Returns:
         Scalar loss.
@@ -33,7 +35,7 @@ def cross_entropy_loss(
     # Apply EOS weighting if needed
     if eos_weight != 1.0:
         weight = torch.where(
-            targets_flat == 3,  # EOS token
+            targets_flat == eos_id,  # EOS token
             torch.full_like(targets_flat, eos_weight, dtype=torch.float),
             torch.ones_like(targets_flat, dtype=torch.float),
         )
@@ -92,6 +94,7 @@ def combined_loss(
     targets: torch.Tensor,
     pad_id: int = 0,
     eos_weight: float = 1.0,
+    eos_id: int = 3,
     teacher_idx: torch.Tensor | None = None,
     teacher_logits: torch.Tensor | None = None,
     teacher_valid: torch.Tensor | None = None,
@@ -105,6 +108,7 @@ def combined_loss(
         targets: (B, T) target tokens.
         pad_id: Padding token ID.
         eos_weight: Weight for EOS token.
+        eos_id: End-of-sequence token ID.
         teacher_idx: (B, T, K) teacher top-K indices.
         teacher_logits: (B, T, K) teacher top-K logits.
         teacher_valid: (B, T) mask for valid teacher positions.
@@ -115,7 +119,7 @@ def combined_loss(
         (total_loss, ce_loss, n_targets) tuple.
     """
     # Cross-entropy loss
-    ce_loss = cross_entropy_loss(logits, targets, pad_id, eos_weight)
+    ce_loss = cross_entropy_loss(logits, targets, pad_id, eos_weight, eos_id)
     
     # Count targets (for reporting)
     mask = targets != pad_id

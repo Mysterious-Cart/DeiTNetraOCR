@@ -62,6 +62,7 @@ def build_dataloader(
     mean: float = 0.5,
     std: float = 0.5,
     max_factor: int = 8,
+    nhead: int = 8,
 ) -> DataLoader:
     """Build a DataLoader with token-budget batching.
     
@@ -79,6 +80,7 @@ def build_dataloader(
         mean: Normalization mean.
         std: Normalization std.
         max_factor: Largest width merge factor for token accounting.
+        nhead: Attention heads, used for the attention-cap batch size.
         
     Returns:
         DataLoader instance.
@@ -115,7 +117,7 @@ def build_dataloader(
         sampler, 
         [tokens_per_sample(h, w, patch_size, choose_downsample_factor(h, w, patch_size, max_tokens, max_factor)) for h, w in sizes],
         2 ** 27,  # Default attention cap
-        8,  # Default heads
+        nhead,
     )
     
     loader = DataLoader(

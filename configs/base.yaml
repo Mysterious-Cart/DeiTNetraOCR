@@ -5,7 +5,7 @@ model:
   nhead: 8
   num_encoder_layers: 6
   num_decoder_layers: 2
-  dim_feedforward: 1024
+  dim_feedforward: 1024  # encoder FFN; the Netra decoder FFN is fixed at 4*d_model
   dropout: 0.1
   patch_size: 8
   stem_layers: 1
@@ -21,10 +21,10 @@ model:
   pos_max_h: 64
   pos_max_w: 2048
   qk_norm: false
+  layer_scale_init: 0.01  # anti-collapse; 0.0 disables
   pad_id: 0
   sos_id: 2
   eos_id: 3
-  unk_id: 1
 
 train:
   epochs: 10
@@ -35,6 +35,9 @@ train:
   warmup_epochs: 1
   scheduler: "cosine"  # "cosine", "linear", "constant"
   grad_clip_norm: 1.0
+  weight_decay: 0.0
+  decoder_lr_scale: 0.1
+  xattn_lr_scale: 0.1
   seed: 42
   diagnostics: true
   diag_samples: 3

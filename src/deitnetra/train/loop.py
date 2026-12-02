@@ -61,6 +61,7 @@ def train_one_step(
         logits = model(images, labels, lengths)
     
     # Compute loss
+    eos_id = getattr(model.config, "eos_id", 3)
     if teacher_data is not None:
         teacher_idx, teacher_logits, teacher_valid = teacher_data
         loss, ce_loss, n_targets = combined_loss(
@@ -68,6 +69,7 @@ def train_one_step(
             labels[:, 1:],  # Target is shifted
             pad_id=model.config.pad_id,
             eos_weight=eos_weight,
+            eos_id=eos_id,
             teacher_idx=teacher_idx,
             teacher_logits=teacher_logits,
             teacher_valid=teacher_valid,
@@ -80,6 +82,7 @@ def train_one_step(
             labels[:, 1:],  # Target is shifted
             pad_id=model.config.pad_id,
             eos_weight=eos_weight,
+            eos_id=eos_id,
             kd_weight=0.0,  # No KD
         )
     

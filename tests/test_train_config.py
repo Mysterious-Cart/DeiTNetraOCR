@@ -49,12 +49,15 @@ class FakeLoader:
         yield self.batch
 
 
-def test_cli_layer_scale_default_is_001(monkeypatch) -> None:
+def test_cli_optional_overrides_default_to_none(monkeypatch) -> None:
     monkeypatch.setattr(
         sys, "argv", ["prog", "--train-manifest", "x", "--dev-manifest", "y"]
     )
     args = cli_train.parse_args()
-    assert args.layer_scale_init == 0.01
+    for name in ("batch_tokens", "max_images", "enc_d_model", "lr",
+                 "layer_scale_init", "max_tokens_per_line",
+                 "decoder_lr_scale", "xattn_lr_scale"):
+        assert getattr(args, name) is None, name
     assert args.init_encoder is None
 
 
