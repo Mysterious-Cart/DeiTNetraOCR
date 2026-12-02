@@ -45,6 +45,7 @@ def test_save_includes_resume_metadata(tmp_path):
     assert ck["global_step"] == 10
     assert "rng_state" in ck
     assert "optimizer_state_dict" in ck
+    assert not list(tmp_path.glob("*.tmp"))  # atomic writes leave no debris
 
 
 def test_resume_restores_model_optimizer_and_metadata(tmp_path):
@@ -72,14 +73,38 @@ def test_resolve_resume_path(tmp_path):
 
 
 def test_resolve_auto_without_file_raises(tmp_path):
-    with pytest.raises(SystemExit):
+    with pytest.raises(FileNotFoundError):
         resolve_resume_path(tmp_path, "auto")
 
 
 def test_validate_resume_config_mismatch_raises():
     saved = {"model": _model_config().__dict__}
-    with pytest.raises(SystemExit):
+    with pytest.raises(ValueError):
         validate_resume_config(_model(vocab_size=60), saved)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("stem_layers", 3),
+    ("max_decode_len", 128),
+    ("pos_max_h", 32),
+    ("pos_max_w", 512),
+])
+def test_validate_resume_config_shape_fields(field, value):
+    saved = {"model": _model_config(**{field: value}).__dict__}
+    with pytest.raises(ValueError):
+        validate_resume_config(_model(**{field: value + 1}), saved)
+
+
+def test_strict_resume_missing_tensor_raises(tmp_path):
+    model = _model()
+    path = tmp_path / "last.pth"
+    save_checkpoint(path, model, _config(_model_config()), 0, 1.0)
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    del checkpoint["model_state_dict"]["decoder.out_proj.weight"]
+    torch.save(checkpoint, path)
+
+    with pytest.raises(ValueError):
+        load_checkpoint(path, _model(), strict=True)
 
 
 def test_validate_resume_config_match_passes():

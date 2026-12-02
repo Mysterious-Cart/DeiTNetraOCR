@@ -25,3 +25,21 @@ def test_init_netra_implies_bilstm(monkeypatch):
     ])
     cfg = _apply_cli_overrides(Config.from_dict({}), parse_args())
     assert cfg.model.use_bilstm is True
+
+
+def test_config_opt_outs_are_preserved(monkeypatch):
+    from deitnetra.cli.train import _apply_cli_overrides
+    from deitnetra.config import Config
+
+    monkeypatch.setattr(sys, "argv", [
+        "prog", "--train-manifest", "x", "--dev-manifest", "y",
+    ])
+    cfg = _apply_cli_overrides(
+        Config.from_dict({"train": {"dashboard": False, "dashboard_open": False,
+                                    "diagnostics": False}}),
+        parse_args(),
+    )
+    assert cfg.train.dashboard is False
+    assert cfg.train.dashboard_open is False
+    assert cfg.train.diagnostics is False
+    assert cfg.train.epochs == 10  # no --epochs: config value wins

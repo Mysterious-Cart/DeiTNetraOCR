@@ -2,27 +2,77 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, fields
 from typing import Any
 
 
-def _as_bool(value: Any) -> bool:
+def _as_int(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"expected an integer, got bool {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise ValueError(f"expected an integer, got {value!r}")
+        return int(value)
     if isinstance(value, str):
-        return value.strip().lower() in ("1", "true", "yes", "on")
-    return bool(value)
+        number = float(value)
+        if not number.is_integer():
+            raise ValueError(f"expected an integer, got {value!r}")
+        return int(number)
+    raise ValueError(f"expected an integer, got {type(value).__name__}")
+
+
+def _as_float(value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"expected a float, got bool {value!r}")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        return float(value)
+    raise ValueError(f"expected a float, got {type(value).__name__}")
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+    raise ValueError(f"expected a boolean, got {value!r}")
 
 
 def _coerce_numeric(obj: Any, int_fields=(), float_fields=(), bool_fields=()) -> None:
-    """Coerce YAML/JSON values that arrive as strings (e.g. ``5e-4``)."""
+    """Coerce YAML/JSON values that arrive as strings (e.g. ``5e-4``).
+
+    Only string-encoded numbers are accepted as a convenience; wrong types
+    (bool for int, non-integral float for int, unknown bool strings) raise.
+    """
     for name in int_fields:
         if hasattr(obj, name):
-            setattr(obj, name, int(getattr(obj, name)))
+            setattr(obj, name, _as_int(getattr(obj, name)))
     for name in float_fields:
         if hasattr(obj, name):
-            setattr(obj, name, float(getattr(obj, name)))
+            setattr(obj, name, _as_float(getattr(obj, name)))
     for name in bool_fields:
         if hasattr(obj, name):
             setattr(obj, name, _as_bool(getattr(obj, name)))
+
+
+def _build_dataclass(cls, data: dict[str, Any]):
+    """Build a dataclass, ignoring unknown keys with a warning (old configs)."""
+    known = {field.name for field in fields(cls)}
+    unknown = sorted(set(data) - known)
+    if unknown:
+        warnings.warn(
+            f"{cls.__name__}: ignoring unknown config keys {unknown}",
+            stacklevel=3,
+        )
+    return cls(**{key: value for key, value in data.items() if key in known})
 
 
 @dataclass
@@ -99,7 +149,7 @@ class Config:
     @classmethod
     def from_dict(cls, config_dict: dict[str, Any]) -> Config:
         """Create config from a dictionary, coercing string-encoded numbers."""
-        model = ModelConfig(**config_dict.get("model", {}))
+        model = _build_dataclass(ModelConfig, config_dict.get("model", {}))
         _coerce_numeric(
             model,
             int_fields=(
@@ -110,11 +160,11 @@ class Config:
                 "bilstm_layers", "pos_max_h", "pos_max_w", "pad_id", "sos_id",
                 "eos_id", "unk_id",
             ),
-            float_fields=("layer_scale_init",),
+            float_fields=("dropout", "layer_scale_init"),
             bool_fields=("mem_proj", "use_bilstm", "qk_norm"),
         )
 
-        train = TrainConfig(**config_dict.get("train", {}))
+        train = _build_dataclass(TrainConfig, config_dict.get("train", {}))
         _coerce_numeric(
             train,
             int_fields=(
@@ -128,6 +178,6 @@ class Config:
         return cls(
             model=model,
             train=train,
-            data=DataConfig(**config_dict.get("data", {})),
-            tokenizer=TokenizerConfig(**config_dict.get("tokenizer", {})),
+            data=_build_dataclass(DataConfig, config_dict.get("data", {})),
+            tokenizer=_build_dataclass(TokenizerConfig, config_dict.get("tokenizer", {})),
         )

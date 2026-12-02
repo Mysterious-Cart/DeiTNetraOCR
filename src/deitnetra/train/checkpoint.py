@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 from pathlib import Path
 from typing import Any
@@ -13,11 +14,14 @@ import torch
 from ..config import Config
 from ..model.layerscale import remap_for_model
 
-# Model fields whose value must match for a resume to be meaningful.
+# Model fields whose value must match for a resume to be meaningful. This
+# includes every field that changes tensor shapes (stem depth, positional
+# table sizes, decoder length) as well as widths and layer counts.
 _RESUME_FIELDS = (
     "vocab_size", "d_model", "nhead", "num_encoder_layers", "num_decoder_layers",
-    "dim_feedforward", "patch_size", "in_channels", "max_tokens_per_line",
-    "max_factor", "enc_d_model", "enc_layers", "mem_proj", "use_bilstm",
+    "dim_feedforward", "dropout", "patch_size", "stem_layers", "in_channels",
+    "max_tokens_per_line", "max_factor", "max_decode_len", "enc_d_model",
+    "enc_layers", "mem_proj", "pos_max_h", "pos_max_w", "use_bilstm",
     "bilstm_layers", "qk_norm", "layer_scale_init",
 )
 
@@ -81,7 +85,7 @@ def resolve_resume_path(out_dir: str | Path, resume: str | None) -> Path | None:
     if str(resume).strip().lower() == "auto":
         path = out_dir / "last.pth"
         if not path.exists():
-            raise SystemExit(f"--resume auto: no checkpoint at {path}")
+            raise FileNotFoundError(f"--resume auto: no checkpoint at {path}")
         return path
     path = Path(resume)
     return path if path.is_absolute() else out_dir / path
@@ -99,7 +103,7 @@ def validate_resume_config(model: Any, saved_config: dict[str, Any]) -> None:
     }
     if mismatched:
         details = ", ".join(f"{k}: ckpt={v[0]!r} model={v[1]!r}" for k, v in mismatched.items())
-        raise SystemExit(f"resume config mismatch ({details})")
+        raise ValueError(f"resume config mismatch ({details})")
 
 
 def save_checkpoint(
@@ -152,7 +156,10 @@ def save_checkpoint(
     if optimizer is not None:
         checkpoint["optimizer_state_dict"] = optimizer.state_dict()
 
-    torch.save(checkpoint, path)
+    # Write atomically: a crash mid-write must not truncate last.pth.
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(checkpoint, tmp)
+    os.replace(tmp, path)
 
     summary = {
         "epoch": epoch,
@@ -162,8 +169,10 @@ def save_checkpoint(
         "global_step": checkpoint["global_step"],
         "path": str(path),
     }
-    with open(path.with_suffix(".json"), "w", encoding="utf-8") as f:
+    json_tmp = path.with_suffix(".json.tmp")
+    with open(json_tmp, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
+    os.replace(json_tmp, path.with_suffix(".json"))
 
 
 def load_checkpoint(
@@ -171,8 +180,14 @@ def load_checkpoint(
     model: torch.nn.Module,
     optimizer: torch.optim.Optimizer | None = None,
     device: torch.device | str = "cpu",
+    strict: bool = False,
+    log=print,
 ) -> dict[str, Any]:
-    """Load a checkpoint into ``model`` (and optionally ``optimizer``)."""
+    """Load a checkpoint into ``model`` (and optionally ``optimizer``).
+
+    ``strict=True`` is the resume path: every model tensor must be present
+    with a matching shape, otherwise a ``ValueError`` lists what is missing.
+    """
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {path}")
@@ -185,11 +200,6 @@ def load_checkpoint(
     model_state = checkpoint.get("model_state_dict", checkpoint)
 
     own = model.state_dict()
-    own_legacy = dict(own)
-    for key, value in own.items():
-        if ".layer." in key:
-            own_legacy.setdefault(key.replace(".layer.", "."), value)
-
     model_state = remap_for_model(model, model_state)
     filtered_state = {
         key: value
@@ -197,16 +207,24 @@ def load_checkpoint(
         if key in own and tuple(value.shape) == tuple(own[key].shape)
     }
 
+    if strict:
+        missing = sorted(set(own) - set(filtered_state))
+        if missing:
+            raise ValueError(
+                f"checkpoint is missing {len(missing)} model tensors "
+                f"(shape or key mismatch): {missing[:10]}"
+            )
+
     n_params = sum(v.numel() for v in filtered_state.values())
-    print(f"  checkpoint seeded {len(filtered_state)} tensors, {n_params:,} params")
+    log(f"  checkpoint loaded {len(filtered_state)} tensors, {n_params:,} params")
 
     model.load_state_dict(filtered_state, strict=False)
 
     if optimizer is not None and "optimizer_state_dict" in checkpoint:
         try:
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        except RuntimeError:
-            print("Warning: Could not load optimizer state")
+        except (RuntimeError, ValueError) as exc:
+            log(f"Warning: Could not load optimizer state: {exc}")
 
     return {
         "epoch": checkpoint.get("epoch", 0),

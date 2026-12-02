@@ -271,6 +271,7 @@
 
       if (type === 'run_start') {
         if (event.run_id) d.runId = String(event.run_id);
+        d.status = 'running';
         const config = event.config && event.config.train;
         const configured = num(config && config.epochs) ?? num(event.epochs);
         if (configured !== null) d.totalEpochs = configured;
@@ -812,7 +813,7 @@
 
   function connectEvents() {
     if (typeof EventSource === 'undefined') return;
-    const source = new EventSource('/events?offset=0');
+    const source = new EventSource('/events');
     state.source = source;
 
     source.onopen = () => {

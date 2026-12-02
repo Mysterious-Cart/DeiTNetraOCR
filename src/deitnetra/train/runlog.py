@@ -8,6 +8,7 @@ and flushed so a dashboard tailing the file sees them immediately.
 from __future__ import annotations
 
 import json
+import math
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +16,17 @@ from pathlib import Path
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _sanitize(value):
+    """Replace non-finite floats so the JSON stays browser-parseable."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _sanitize(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize(item) for item in value]
+    return value
 
 
 class RunLogger:
@@ -47,8 +59,8 @@ class RunLogger:
                 ``str`` as a fallback.
         """
         record = {"ts": _utc_now(), "run_id": self.run_id, "event": name}
-        record.update(data)
-        line = json.dumps(record, ensure_ascii=False, default=str)
+        record.update(_sanitize(data))
+        line = json.dumps(record, ensure_ascii=False, default=str, allow_nan=False)
         with self._lock:
             if self._closed:
                 return

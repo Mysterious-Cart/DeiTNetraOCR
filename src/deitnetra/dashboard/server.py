@@ -92,10 +92,14 @@ def _attention_files(run_dir: Path) -> list[str]:
 
 
 def _parse_offset(query: str, last_event_id: str | None) -> int:
-    """Resolve the starting byte offset from the query or SSE header."""
-    raw = parse_qs(query).get("offset", [None])[0]
+    """Resolve the starting byte offset.
+
+    ``Last-Event-ID`` wins over the query so an SSE reconnect resumes instead
+    of replaying the whole log from ``?offset=0``.
+    """
+    raw = last_event_id
     if raw in (None, ""):
-        raw = last_event_id
+        raw = parse_qs(query).get("offset", [None])[0]
     if raw in (None, ""):
         return 0
     try:
@@ -269,9 +273,9 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if candidate == base_resolved:
             return None
         try:
-            if not candidate.is_relative_to(base_resolved):
-                return None
-        except (OSError, ValueError):
+            candidate.relative_to(base_resolved)
+        except ValueError:
+            # Python 3.8-compatible containment check.
             return None
         return candidate
 

@@ -10,6 +10,13 @@ from pathlib import Path
 
 import pytest
 
+from deitnetra.dashboard.server import _parse_offset
+
+
+def test_last_event_id_wins_over_query_offset():
+    assert _parse_offset("offset=0", "999") == 999
+    assert _parse_offset("offset=42", None) == 42
+
 from deitnetra.dashboard.server import DashboardServer
 
 

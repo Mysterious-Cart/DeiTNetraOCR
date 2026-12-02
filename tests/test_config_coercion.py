@@ -1,3 +1,5 @@
+import pytest
+
 from deitnetra.config import Config
 
 
@@ -15,3 +17,26 @@ def test_string_numbers_are_coerced():
     assert config.train.min_lr == 5e-5
     assert config.train.epochs == 2
     assert config.train.dashboard is False
+
+
+def test_dropout_string_is_coerced():
+    assert Config.from_dict({"model": {"dropout": "1e-1"}}).model.dropout == 0.1
+
+
+def test_unknown_keys_are_ignored_with_warning():
+    with pytest.warns(UserWarning):
+        config = Config.from_dict({
+            "model": {"d_model": 32, "decoder_dim_feedforward": 1536},
+            "data": {"num_workers": 4},
+        })
+    assert config.model.d_model == 32
+
+
+@pytest.mark.parametrize("data", [
+    {"train": {"epochs": 10.9}},
+    {"train": {"dashboard": "tru"}},
+    {"model": {"d_model": True}},
+])
+def test_invalid_types_raise(data):
+    with pytest.raises(ValueError):
+        Config.from_dict(data)

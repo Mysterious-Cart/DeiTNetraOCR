@@ -175,7 +175,11 @@ def train_one_epoch(
             )
         
         if log_every and (step + 1) % log_every == 0:
-            print(f"  Step {step + 1}: loss={loss.item():.4f}")
+            message = f"  Step {step + 1}: loss={loss.item():.4f}"
+            if logger is not None:
+                logger.log(message)
+            else:
+                print(message)
     
     mean_loss = total_loss / max(1, total_targets)
     mean_grad_norm = total_grad_norm / max(1, step_count)

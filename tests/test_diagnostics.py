@@ -125,6 +125,24 @@ def test_tokens_to_grid_maps_and_pads():
     assert float(small[1, 2]) == 0.0
 
 
+def test_tokens_to_grid_preserves_width_on_truncation():
+    grid = _tokens_to_grid(np.arange(2048, dtype=np.float32), 32, 128)
+    assert grid.shape == (16, 128)
+    assert float(grid[0, 127]) == 127.0
+    assert float(grid[15, 127]) == 2047.0
+
+
+def test_capture_attention_with_qk_norm(tmp_path):
+    from pathlib import Path
+
+    model = _make_model(qk_norm=True)
+    result = capture_attention(
+        model, _make_image(), None, tmp_path, 1, 0, max_steps=2
+    )
+    assert "error" not in result, result.get("error")
+    assert Path(result["overlay"]).exists()
+
+
 def test_capture_attention_writes_artifacts(tmp_path):
     model = _make_model()
     image = _make_image()

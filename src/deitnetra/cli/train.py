@@ -43,7 +43,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--train-manifest", required=True, help="Training manifest")
     parser.add_argument("--dev-manifest", required=True, help="Development manifest")
     parser.add_argument("--out-dir", default="artifacts", help="Output directory")
-    parser.add_argument("--epochs", type=int, default=10, help="Number of epochs")
+    parser.add_argument("--epochs", type=int, default=None,
+                        help="Number of epochs (default: config, or the resumed run's target)")
     parser.add_argument("--batch-tokens", type=int, default=8192, help="Batch token budget")
     parser.add_argument("--max-images", type=int, default=4, help="Max images per batch")
     parser.add_argument("--enc-d-model", type=int, default=384, help="Encoder dimension")
@@ -74,16 +75,16 @@ def parse_args() -> argparse.Namespace:
                         help="cross-attention LR as a further multiple of the decoder LR")
     parser.add_argument("--resume", default=None,
                         help="Resume from 'auto' (<out-dir>/last.pth) or a checkpoint path")
-    parser.add_argument("--no-dashboard", action="store_true",
+    parser.add_argument("--no-dashboard", action="store_true", default=None,
                         help="Do not start the live dashboard")
-    parser.add_argument("--dashboard-port", type=int, default=8765,
-                        help="Dashboard port (127.0.0.1)")
-    parser.add_argument("--no-open", action="store_true",
+    parser.add_argument("--dashboard-port", type=int, default=None,
+                        help="Dashboard port (default: config, 8765)")
+    parser.add_argument("--no-open", action="store_true", default=None,
                         help="Do not open the dashboard in a browser")
-    parser.add_argument("--no-diagnostics", action="store_true",
+    parser.add_argument("--no-diagnostics", action="store_true", default=None,
                         help="Skip attention/encoder diagnostics")
-    parser.add_argument("--diag-samples", type=int, default=3,
-                        help="Dev samples captured per epoch")
+    parser.add_argument("--diag-samples", type=int, default=None,
+                        help="Dev samples captured per epoch (default: config, 3)")
     
     return parser.parse_args()
 
@@ -94,7 +95,8 @@ def _apply_cli_overrides(config: Config, args: argparse.Namespace) -> Config:
     A Netra seed implies the BiLSTM it contains, so requesting one enables
     ``use_bilstm`` even when the flag is omitted.
     """
-    config.train.epochs = args.epochs
+    if args.epochs is not None:
+        config.train.epochs = args.epochs
     config.train.batch_tokens = args.batch_tokens
     config.train.max_batch_images = args.max_images
     config.train.base_lr = args.lr
@@ -110,11 +112,16 @@ def _apply_cli_overrides(config: Config, args: argparse.Namespace) -> Config:
         config.model.qk_norm = True
     if args.bilstm or args.init_netra or args.init_bilstm:
         config.model.use_bilstm = True
-    config.train.dashboard = not args.no_dashboard
-    config.train.dashboard_port = args.dashboard_port
-    config.train.dashboard_open = not args.no_open
-    config.train.diagnostics = not args.no_diagnostics
-    config.train.diag_samples = args.diag_samples
+    if args.no_dashboard is not None:
+        config.train.dashboard = not args.no_dashboard
+    if args.dashboard_port is not None:
+        config.train.dashboard_port = args.dashboard_port
+    if args.no_open is not None:
+        config.train.dashboard_open = not args.no_open
+    if args.no_diagnostics is not None:
+        config.train.diagnostics = not args.no_diagnostics
+    if args.diag_samples is not None:
+        config.train.diag_samples = args.diag_samples
     return config
 
 
@@ -146,6 +153,7 @@ def main() -> int:
             device=str(device),
             resume=args.resume,
         )
+        run_log.event("status", state="running")
         run_log.log(f"Training on {device}, bf16={use_bf16}")
 
         if config.train.dashboard:
@@ -249,14 +257,22 @@ def main() -> int:
         global_step = 0
         resume_path = resolve_resume_path(out_dir, args.resume)
         if resume_path is not None:
-            meta = load_checkpoint(resume_path, model, optimizer, device=device)
+            meta = load_checkpoint(
+                resume_path, model, optimizer, device=device,
+                strict=True, log=run_log.log,
+            )
             validate_resume_config(model, meta["config"])
             start_epoch = int(meta["epoch"]) + 1
             best_cer = float(meta["best_cer"])
             global_step = int(meta["global_step"])
             restore_rng_state(meta.get("rng_state"))
+            if args.epochs is None:
+                saved_train = (meta.get("config") or {}).get("train", {})
+                if "epochs" in saved_train:
+                    config.train.epochs = int(saved_train["epochs"])
             run_log.event("resume", path=str(resume_path), start_epoch=start_epoch,
                           best_cer=best_cer, global_step=global_step)
+            run_log.event("status", state="running")
             run_log.log(f"Resumed from {resume_path} at epoch {start_epoch + 1}")
 
         if start_epoch >= config.train.epochs:
@@ -277,6 +293,7 @@ def main() -> int:
                           lr=[group["lr"] for group in optimizer.param_groups])
             run_log.log(f"Epoch {epoch + 1}/{config.train.epochs}, lr={lr:.2e}")
 
+            epoch_started = time.time()
             start_time = time.time()
             train_loss, train_targets, grad_norm, steps = train_one_epoch(
                 model,
@@ -321,10 +338,13 @@ def main() -> int:
                 try:
                     from ..diagnostics.attention import capture_attention
                     from ..diagnostics.encoder import encoder_stats
-                    if first_batch is None:
-                        first_batch = next(iter(dev_loader))
-                    if first_batch is not None and first_batch["images"]:
-                        diag_images = first_batch["images"]
+                    diag_images = []
+                    for diag_batch in dev_loader:
+                        if diag_batch is not None:
+                            diag_images.extend(diag_batch["images"])
+                        if len(diag_images) >= config.train.diag_samples:
+                            break
+                    if diag_images:
                         diag_stats = encoder_stats(model, diag_images[0].to(device))
                         for i in range(min(config.train.diag_samples, len(diag_images))):
                             result = capture_attention(
@@ -353,10 +373,15 @@ def main() -> int:
             if is_best:
                 best_cer = dev_cer
 
+            # Write best before last: a crash between writes must not leave
+            # last.pth ahead of a missing best.pth.
             for name, best_flag in (
                 (f"epoch_{epoch + 1:04d}.pth", is_best),
-                ("last.pth", False),
+                ("best.pth", True),
+                ("last.pth", is_best),
             ):
+                if name == "best.pth" and not is_best:
+                    continue
                 target = out_dir / name
                 save_checkpoint(
                     target, model, config, epoch, dev_cer, optimizer,
@@ -364,15 +389,6 @@ def main() -> int:
                 )
                 run_log.event("checkpoint", epoch=epoch, path=str(target),
                               is_best=best_flag, best_cer=best_cer)
-
-            if is_best:
-                target = out_dir / "best.pth"
-                save_checkpoint(
-                    target, model, config, epoch, dev_cer, optimizer,
-                    is_best=True, best_cer=best_cer, global_step=global_step,
-                )
-                run_log.event("checkpoint", epoch=epoch, path=str(target),
-                              is_best=True, best_cer=best_cer)
 
             run_log.event(
                 "epoch_end",
@@ -385,7 +401,8 @@ def main() -> int:
                 gate=gate_stats,
                 encoder=diag_stats,
                 artifacts=artifacts,
-                seconds=train_time,
+                train_seconds=train_time,
+                seconds=time.time() - epoch_started,
                 global_step=global_step,
                 best_cer=best_cer,
             )
@@ -396,7 +413,8 @@ def main() -> int:
     except Exception as exc:
         run_log.event("error", message=str(exc), traceback=traceback.format_exc())
         run_log.event("status", state="failed", message=str(exc))
-        raise
+        run_log.log(f"Training failed: {exc}")
+        return 1
     finally:
         if dashboard is not None:
             try:

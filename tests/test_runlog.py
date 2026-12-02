@@ -25,3 +25,16 @@ def test_close_is_idempotent(tmp_path):
     logger = RunLogger(tmp_path)
     logger.close()
     logger.close()
+
+
+def test_non_finite_floats_become_null(tmp_path):
+    logger = RunLogger(tmp_path)
+    logger.event("metrics", loss=float("nan"), grad=float("inf"),
+                 nested={"x": float("-inf")})
+    logger.close()
+
+    line = (tmp_path / "logs" / "events.jsonl").read_text(encoding="utf-8").strip()
+    record = json.loads(line)  # strict JSON would reject NaN/Infinity
+    assert record["loss"] is None
+    assert record["grad"] is None
+    assert record["nested"]["x"] is None

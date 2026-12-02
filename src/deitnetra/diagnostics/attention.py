@@ -107,16 +107,28 @@ def _install_attention_hook(module: Any, sink: list[np.ndarray]):
     return module.register_forward_pre_hook(pre_hook, with_kwargs=True)
 
 
-def _tokens_to_grid(vector: np.ndarray, h_tok: int) -> np.ndarray:
-    """Fold an ``(S,)`` attention vector onto the ``(h, w)`` patch grid.
+def _tokens_to_grid(
+    vector: np.ndarray,
+    h_tok: int,
+    w_tok: int | None = None,
+) -> np.ndarray:
+    """Fold an ``(S,)`` attention vector onto the patch grid.
 
-    ``h = h_tok``; ``w = max(1, ceil(S / h))``. The vector is padded with zeros
-    or sliced to ``h * w`` when truncation changed the token count.
+    When ``w_tok`` is known (the real patch-grid width), keep that width and
+    crop rows so truncated sequences do not reflow into the wrong columns:
+    ``h = ceil(S / w_tok)``. Without ``w_tok``, fall back to the legacy
+    ``ceil(S / h_tok)`` width.
     """
     v = np.nan_to_num(np.asarray(vector, dtype=np.float32).ravel(), nan=0.0)
     s = int(v.size)
-    h = max(1, min(int(h_tok), s)) if s > 0 else 1
-    w = max(1, int(math.ceil(s / h))) if s > 0 else 1
+    if s == 0:
+        return np.zeros((1, 1), dtype=np.float32)
+    if w_tok is None:
+        h = max(1, min(int(h_tok), s))
+        w = max(1, int(math.ceil(s / h)))
+    else:
+        w = max(1, int(w_tok))
+        h = max(1, min(int(h_tok), int(math.ceil(s / w))))
     buf = np.zeros(h * w, dtype=np.float32)
     n = min(s, h * w)
     buf[:n] = v[:n]
@@ -202,7 +214,7 @@ def capture_attention(
         x = image.detach().float().to(device) if torch.is_tensor(image) else image
 
         memory, mask = model.encode_batch([x])
-        _tokens, h_tok, _w_tok = model.patchify.forward_with_grid(x)
+        _tokens, h_tok, w_tok = model.patchify.forward_with_grid(x)
         s_len = int(memory.shape[1])
         if s_len == 0:
             raise RuntimeError("encoder produced no memory tokens")
@@ -233,7 +245,7 @@ def capture_attention(
         vector = np.mean(np.stack([r.astype(np.float32) for r in rows]), axis=0)
         vector = np.asarray(vector, dtype=np.float32).ravel()[:s_len]
 
-        grid = _tokens_to_grid(vector, h_tok)
+        grid = _tokens_to_grid(vector, h_tok, w_tok)
         h, w = int(grid.shape[0]), int(grid.shape[1])
 
         # Target size is the input line image in pixels (W, H).
