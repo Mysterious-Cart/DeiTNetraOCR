@@ -14,6 +14,7 @@ import yaml
 from ..config import Config
 from ..data.batching import build_dataloader
 from ..data.manifest import read_manifest
+from ..distill.teacher import TeacherLogits
 from ..model.model import DeiTNetraOCR
 from ..model.collapse import collapse_report
 from ..model.layerscale import gamma_summary
@@ -81,6 +82,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--xattn-lr-scale", type=float, default=None,
                         help="cross-attention LR as a further multiple of the decoder LR "
                              "(default: config)")
+    parser.add_argument("--kd-weight", type=float, default=None,
+                        help="Knowledge-distillation loss weight (default: config, 0 = off)")
+    parser.add_argument("--kd-temp", type=float, default=None,
+                        help="KD softmax temperature (default: config, 2.0)")
+    parser.add_argument("--teacher-dir", default=None,
+                        help="Precomputed teacher-logit directory (see "
+                             "python -m deitnetra.cli.precompute)")
+    parser.add_argument("--eos-weight", type=float, default=None,
+                        help="Loss weight for the EOS token (default: config, 1.0)")
+    parser.add_argument("--log-every", type=int, default=None,
+                        help="Log every N steps (default: config, 100)")
     parser.add_argument("--resume", default=None,
                         help="Resume from 'auto' (<out-dir>/last.pth) or a checkpoint path")
     parser.add_argument("--no-dashboard", action="store_true", default=None,
@@ -128,6 +140,16 @@ def _apply_cli_overrides(config: Config, args: argparse.Namespace) -> Config:
         config.train.decoder_lr_scale = args.decoder_lr_scale
     if args.xattn_lr_scale is not None:
         config.train.xattn_lr_scale = args.xattn_lr_scale
+    if args.kd_weight is not None:
+        config.train.kd_weight = args.kd_weight
+    if args.kd_temp is not None:
+        config.train.kd_temp = args.kd_temp
+    if args.teacher_dir is not None:
+        config.train.teacher_dir = args.teacher_dir
+    if args.eos_weight is not None:
+        config.train.eos_weight = args.eos_weight
+    if args.log_every is not None:
+        config.train.log_every = args.log_every
     if args.no_dashboard is not None:
         config.train.dashboard = not args.no_dashboard
     if args.dashboard_port is not None:
@@ -204,6 +226,19 @@ def main() -> int:
         dev_manifest = args.dev_manifest or config.data.dev_manifest
         train_samples = read_manifest(train_manifest)
         dev_samples = read_manifest(dev_manifest)
+
+        teacher = None
+        if config.train.kd_weight > 0.0:
+            if not config.train.teacher_dir:
+                raise ValueError(
+                    "--kd-weight > 0 requires --teacher-dir "
+                    "(run python -m deitnetra.cli.precompute first)"
+                )
+            teacher = TeacherLogits(config.train.teacher_dir, train_manifest)
+            run_log.log(
+                f"KD teacher: {len(teacher.shards)} shard(s), top-{teacher.k}, "
+                f"weight={config.train.kd_weight}, temp={config.train.kd_temp}"
+            )
 
         tokenizer = SimpleTokenizer(config.tokenizer.char2idx_json)
 
@@ -337,6 +372,11 @@ def main() -> int:
                 use_bf16,
                 max_steps=args.max_steps,
                 grad_clip_norm=config.train.grad_clip_norm,
+                kd_weight=config.train.kd_weight,
+                kd_temp=config.train.kd_temp,
+                eos_weight=config.train.eos_weight,
+                teacher=teacher,
+                log_every=config.train.log_every,
                 logger=run_log,
                 epoch=epoch,
             )

@@ -38,6 +38,11 @@ train:
   weight_decay: 0.0
   decoder_lr_scale: 0.1
   xattn_lr_scale: 0.1
+  kd_weight: 0.0        # sparse top-K KL; requires teacher_dir / --teacher-dir
+  kd_temp: 2.0
+  eos_weight: 1.0
+  teacher_dir: ""       # output of python -m deitnetra.cli.precompute
+  log_every: 100
   seed: 42
   diagnostics: true
   diag_samples: 3

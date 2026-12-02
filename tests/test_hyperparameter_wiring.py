@@ -39,6 +39,43 @@ def test_base_yaml_values_survive_without_cli_overrides(monkeypatch):
     assert config.model.layer_scale_init == 0.01
     assert config.train.decoder_lr_scale == 0.1
     assert config.train.xattn_lr_scale == 0.1
+    assert config.train.kd_weight == 0.0
+    assert config.train.teacher_dir == ""
+    assert config.train.log_every == 100
+
+
+def test_teacher_logits_lookup_reads_shards(tmp_path):
+    import json
+
+    from deitnetra.distill.teacher import TeacherLogits
+
+    kd_dir = tmp_path / "kd"
+    kd_dir.mkdir()
+    idx = np.arange(10, dtype=np.int16).reshape(5, 2)
+    prob = np.full((5, 2), 0.5, dtype=np.float16)
+    offsets = np.array([0, 3, 5], dtype=np.int64)
+    idx.tofile(kd_dir / "shard0000.idx.i16")
+    prob.tofile(kd_dir / "shard0000.prob.f16")
+    offsets.tofile(kd_dir / "shard0000.offsets.i64")
+    (kd_dir / "meta.json").write_text(json.dumps({
+        "topk": 2,
+        "rows": 2,
+        "shards": [
+            {"prefix": "shard0000", "row_start": 0, "row_end": 2, "positions": 5}
+        ],
+    }), encoding="utf-8")
+
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text("image\ttext\na.png\tx\nb.png\ty\n", encoding="utf-8")
+
+    teacher = TeacherLogits(kd_dir, manifest)
+    teacher_idx, teacher_prob, valid = teacher.lookup(["a.png", "b.png"], 4, "cpu")
+
+    assert teacher_idx.shape == (2, 4, 2)
+    assert teacher_prob.shape == (2, 4, 2)
+    assert bool(valid[0, :3].all()) and not bool(valid[0, 3])
+    assert bool(valid[1, :2].all()) and not bool(valid[1, 2])
+    assert teacher.lookup(["missing.png"], 4, "cpu") is None
 
 
 def test_manifests_are_optional_and_fall_back_to_config(monkeypatch):

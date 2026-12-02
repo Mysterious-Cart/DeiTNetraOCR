@@ -119,6 +119,11 @@ class TrainConfig:
     weight_decay: float = 0.0
     decoder_lr_scale: float = 0.1
     xattn_lr_scale: float = 0.1
+    kd_weight: float = 0.0
+    kd_temp: float = 2.0
+    eos_weight: float = 1.0
+    teacher_dir: str = ""
+    log_every: int = 100
     seed: int = 42
     diagnostics: bool = True
     diag_samples: int = 3
@@ -171,11 +176,12 @@ class Config:
             train,
             int_fields=(
                 "epochs", "batch_tokens", "max_batch_images", "warmup_epochs",
-                "seed", "diag_samples", "dashboard_port",
+                "seed", "diag_samples", "dashboard_port", "log_every",
             ),
             float_fields=(
                 "base_lr", "min_lr", "grad_clip_norm", "weight_decay",
                 "decoder_lr_scale", "xattn_lr_scale",
+                "kd_weight", "kd_temp", "eos_weight",
             ),
             bool_fields=("diagnostics", "dashboard", "dashboard_open"),
         )

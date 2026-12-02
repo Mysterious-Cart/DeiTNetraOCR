@@ -23,6 +23,12 @@ def test_dropout_string_is_coerced():
     assert Config.from_dict({"model": {"dropout": "1e-1"}}).model.dropout == 0.1
 
 
+def test_kd_fields_are_coerced():
+    config = Config.from_dict({"train": {"kd_weight": "0.5", "log_every": "10"}})
+    assert config.train.kd_weight == 0.5
+    assert config.train.log_every == 10
+
+
 def test_unknown_keys_are_ignored_with_warning():
     with pytest.warns(UserWarning):
         config = Config.from_dict({

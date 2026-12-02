@@ -257,4 +257,18 @@ python -m deitnetra.cli.dashboard --run-dir artifacts/run
 `--no-diagnostics` skips attention/encoder capture; `--diag-samples N` controls
 how many dev lines are rendered per epoch.
 
-The KD teacher is still not wired into the CLI, although `distill/` exists and is ported.
+Knowledge distillation is wired end to end: precompute the teacher's sparse
+top-K logits over the training manifest, then enable the KD term.
+
+```bash
+# 1. Precompute teacher top-K logits (writes meta.json + shards)
+python -m deitnetra.cli.precompute --manifest data/train.tsv --out-dir artifacts/kd
+
+# 2. Train with KD (teacher_dir must match the training manifest)
+python -m deitnetra.cli.train ... \
+  --kd-weight 0.5 --kd-temp 2.0 --teacher-dir artifacts/kd
+```
+
+`--eos-weight` up-weights the EOS position, and `--log-every N` controls the
+step-log cadence. The config carries the same fields (`train.kd_weight`,
+`train.kd_temp`, `train.eos_weight`, `train.teacher_dir`, `train.log_every`).
