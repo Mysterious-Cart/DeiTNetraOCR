@@ -8,7 +8,6 @@ from typing import Any
 import torch
 from torch.utils.data import DataLoader
 
-from ..data.collate import collate_fn
 from ..model.model import DeiTNetraOCR
 from .loss import combined_loss
 
@@ -24,9 +23,9 @@ def train_one_step(
     eos_weight: float = 1.0,
     teacher: Any = None,
     grad_clip_norm: float = 1.0,
-) -> tuple[torch.Tensor, int]:
+) -> tuple[torch.Tensor, int, float]:
     """Train for one step.
-    
+
     Args:
         model: Model to train.
         batch: Batch data.
@@ -38,9 +37,10 @@ def train_one_step(
         eos_weight: EOS token weight.
         teacher: Teacher model for KD.
         grad_clip_norm: Global-norm clip value for gradients.
-        
+
     Returns:
-        (loss, n_targets) tuple.
+        ``(loss, n_targets, grad_norm)`` where ``grad_norm`` is the pre-clip
+        total gradient norm.
     """
     model.train()
     
@@ -86,10 +86,10 @@ def train_one_step(
     # Backward pass
     optimizer.zero_grad()
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
     optimizer.step()
-    
-    return loss, n_targets
+
+    return loss, n_targets, float(grad_norm)
 
 
 def train_one_epoch(
@@ -105,9 +105,11 @@ def train_one_epoch(
     log_every: int = 100,
     max_steps: int = 0,
     grad_clip_norm: float = 1.0,
-) -> tuple[float, int]:
+    logger: Any = None,
+    epoch: int = 0,
+) -> tuple[float, int, float, int]:
     """Train for one epoch.
-    
+
     Args:
         model: Model to train.
         loader: DataLoader.
@@ -118,15 +120,18 @@ def train_one_epoch(
         kd_temp: Knowledge distillation temperature.
         eos_weight: EOS token weight.
         teacher: Teacher model for KD.
-        log_every: Log frequency.
+        log_every: Console log frequency.
         max_steps: Maximum steps to run (0 = all).
         grad_clip_norm: Global-norm clip value for gradients.
-        
+        logger: Optional ``RunLogger`` for structured step events.
+        epoch: Zero-based epoch for events.
+
     Returns:
-        (mean_loss, total_targets) tuple.
+        ``(mean_loss, total_targets, mean_grad_norm, step_count)``.
     """
     total_loss = 0.0
     total_targets = 0
+    total_grad_norm = 0.0
     step_count = 0
     
     for step, batch in enumerate(loader):
@@ -135,8 +140,9 @@ def train_one_epoch(
             
         if batch is None:
             continue
-            
-        loss, n_targets = train_one_step(
+
+        started = time.perf_counter()
+        loss, n_targets, grad_norm = train_one_step(
             model,
             batch,
             optimizer,
@@ -148,13 +154,29 @@ def train_one_epoch(
             teacher,
             grad_clip_norm,
         )
+        seconds = time.perf_counter() - started
         
         total_loss += loss.item() * n_targets
         total_targets += n_targets
+        total_grad_norm += grad_norm
         step_count += 1
+
+        if logger is not None:
+            logger.event(
+                "step",
+                epoch=epoch,
+                step=step + 1,
+                loss=loss.item(),
+                grad_norm=grad_norm,
+                lr=[group.get("lr") for group in optimizer.param_groups],
+                images=len(batch["images"]),
+                tokens=int(batch["label_lengths"].sum().item()),
+                seconds=seconds,
+            )
         
         if log_every and (step + 1) % log_every == 0:
             print(f"  Step {step + 1}: loss={loss.item():.4f}")
     
     mean_loss = total_loss / max(1, total_targets)
-    return mean_loss, total_targets
+    mean_grad_norm = total_grad_norm / max(1, step_count)
+    return mean_loss, total_targets, mean_grad_norm, step_count

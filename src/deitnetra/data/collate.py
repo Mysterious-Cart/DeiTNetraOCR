@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 import torch
-from torch.utils.data import DataLoader
 
 from ..model.patchify import choose_downsample_factor, tokens_per_sample
 

@@ -1,0 +1,101 @@
+import random
+
+import numpy as np
+import pytest
+import torch
+
+from deitnetra.config import Config, DataConfig, ModelConfig, TokenizerConfig, TrainConfig
+from deitnetra.model.model import DeiTNetraOCR
+from deitnetra.train.checkpoint import (
+    capture_rng_state,
+    load_checkpoint,
+    resolve_resume_path,
+    restore_rng_state,
+    save_checkpoint,
+    validate_resume_config,
+)
+
+
+def _model_config(**kw):
+    base = dict(vocab_size=50, d_model=32, nhead=4, num_encoder_layers=1,
+                num_decoder_layers=1, dim_feedforward=64, layer_scale_init=0.0)
+    base.update(kw)
+    return ModelConfig(**base)
+
+
+def _config(model_config):
+    return Config(model=model_config, train=TrainConfig(),
+                  data=DataConfig(), tokenizer=TokenizerConfig())
+
+
+def _model(**kw):
+    return DeiTNetraOCR(_model_config(**kw))
+
+
+def test_save_includes_resume_metadata(tmp_path):
+    model = _model()
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    path = tmp_path / "epoch_0001.pth"
+    save_checkpoint(path, model, _config(_model_config()), 0, 1.2, opt,
+                    is_best=True, best_cer=1.1, global_step=10)
+
+    ck = torch.load(path, map_location="cpu", weights_only=True)
+    assert ck["epoch"] == 0
+    assert ck["best_cer"] == 1.1
+    assert ck["global_step"] == 10
+    assert "rng_state" in ck
+    assert "optimizer_state_dict" in ck
+
+
+def test_resume_restores_model_optimizer_and_metadata(tmp_path):
+    src = _model()
+    opt = torch.optim.Adam(src.parameters(), lr=1e-3)
+    path = tmp_path / "last.pth"
+    save_checkpoint(path, src, _config(_model_config()), 3, 0.9, opt,
+                    best_cer=0.8, global_step=42)
+
+    dst = _model()
+    opt2 = torch.optim.Adam(dst.parameters(), lr=1e-3)
+    meta = load_checkpoint(path, dst, opt2)
+    assert meta["epoch"] == 3
+    assert meta["best_cer"] == 0.8
+    assert meta["global_step"] == 42
+    for key, value in src.state_dict().items():
+        assert torch.equal(value, dst.state_dict()[key])
+
+
+def test_resolve_resume_path(tmp_path):
+    (tmp_path / "last.pth").write_bytes(b"x")
+    assert resolve_resume_path(tmp_path, None) is None
+    assert resolve_resume_path(tmp_path, "auto") == tmp_path / "last.pth"
+    assert resolve_resume_path(tmp_path, "custom.pth") == tmp_path / "custom.pth"
+
+
+def test_resolve_auto_without_file_raises(tmp_path):
+    with pytest.raises(SystemExit):
+        resolve_resume_path(tmp_path, "auto")
+
+
+def test_validate_resume_config_mismatch_raises():
+    saved = {"model": _model_config().__dict__}
+    with pytest.raises(SystemExit):
+        validate_resume_config(_model(vocab_size=60), saved)
+
+
+def test_validate_resume_config_match_passes():
+    saved = {"model": _model_config().__dict__}
+    validate_resume_config(_model(), saved)
+
+
+def test_rng_roundtrip():
+    torch.manual_seed(0)
+    random.seed(0)
+    np.random.seed(0)
+    state = capture_rng_state()
+    a = torch.rand(1)
+    b = random.random()
+    c = np.random.rand()
+    restore_rng_state(state)
+    assert torch.equal(a, torch.rand(1))
+    assert b == random.random()
+    assert c == np.random.rand()

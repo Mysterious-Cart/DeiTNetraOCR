@@ -5,8 +5,6 @@ Drop-in multi-head attention with per-head LayerNorm on q and k.
 
 from __future__ import annotations
 
-import math
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F

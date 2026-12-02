@@ -6,7 +6,6 @@ from pathlib import Path
 
 import torch
 
-from ..config import ModelConfig
 from ..model.model import DeiTNetraOCR
 from ..model.layerscale import remap_for_model
 
@@ -83,7 +82,7 @@ def load_encoder_weights(model: DeiTNetraOCR, path: str | Path, log) -> int:
     # Apply remapping for LayerScale
     remap = remap_for_model(model, remap)
     
-    missing, _ = model.load_state_dict(remap, strict=False)
+    model.load_state_dict(remap, strict=False)
     n_params = sum(v.numel() for v in remap.values())
     log(f"  encoder seeded from {Path(path).name}: {len(remap)} tensors, "
         f"{n_params:,} params ({100*n_params/sum(p.numel() for p in model.encoder.parameters()):.0f}% of encoder); "
@@ -167,7 +166,7 @@ def load_decoder_weights(model: DeiTNetraOCR, path: str | Path, log) -> int:
     # Apply remapping for LayerScale
     remap = remap_for_model(model, remap)
     
-    missing, _ = model.load_state_dict(remap, strict=False)
+    model.load_state_dict(remap, strict=False)
     n_params = sum(v.numel() for v in remap.values())
     log(f"  decoder seeded from {Path(path).name}: {len(remap)} tensors, "
         f"{n_params:,} params ({100*n_params/sum(p.numel() for p in model.decoder.parameters()):.0f}% of decoder)")

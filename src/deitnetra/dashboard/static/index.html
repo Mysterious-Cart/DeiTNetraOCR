@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DeiTNetraOCR · Training Dashboard</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">◧</span>
+      <div>
+        <h1>DeiTNetraOCR</h1>
+        <p class="subtitle">Local training dashboard</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span class="mono muted" id="run-id">run —</span>
+      <span class="mono muted" id="updated">no events yet</span>
+      <span class="badge idle" id="status-badge">connecting</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel span-2">
+      <div class="panel-head">
+        <h2>Run progress</h2>
+        <span class="mono muted" id="status-message"></span>
+      </div>
+      <div class="progress-body">
+        <div class="hero">
+          <div class="hero-value" id="epoch-value">—</div>
+          <div class="hero-label">epoch</div>
+        </div>
+        <div class="progress-bars">
+          <div class="metric-row"><span>Epoch</span><strong id="epoch-fraction">—</strong></div>
+          <div class="track"><div class="track-fill" id="epoch-bar"></div></div>
+          <div class="metric-row"><span>Step in epoch</span><strong id="step-value">—</strong></div>
+          <div class="metric-row"><span>Latest loss</span><strong id="loss-value">—</strong></div>
+          <div class="metric-row"><span>Latest CER (teacher / greedy)</span><strong id="cer-value">—</strong></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel span-2">
+      <div class="panel-head">
+        <h2>Loss</h2>
+        <div class="legend" id="loss-legend"></div>
+      </div>
+      <canvas class="chart" id="loss-chart" height="170"></canvas>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>CER (%)</h2>
+        <div class="legend" id="cer-legend"></div>
+      </div>
+      <canvas class="chart" id="cer-chart" height="170"></canvas>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Learning rates</h2>
+      </div>
+      <div class="stack empty" id="lr-groups">Waiting for epoch_start…</div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Gradient norm</h2>
+      </div>
+      <canvas class="chart" id="grad-chart" height="150"></canvas>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Throughput</h2>
+      </div>
+      <canvas class="chart" id="throughput-chart" height="110"></canvas>
+      <div class="stat-grid" id="throughput-stats"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Gate metrics</h2>
+      </div>
+      <div class="stack empty" id="gate-metrics">Waiting for epoch_end…</div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Encoder layers</h2>
+      </div>
+      <div class="stack empty" id="encoder-metrics">Waiting for diagnostics…</div>
+    </section>
+
+    <section class="panel span-2">
+      <div class="panel-head">
+        <h2>Attention samples</h2>
+        <span class="mono muted" id="attention-count"></span>
+      </div>
+      <div class="thumbs" id="attention-grid">
+        <p class="empty">No attention artifacts yet.</p>
+      </div>
+    </section>
+
+    <section class="panel span-2 log-panel">
+      <div class="panel-head">
+        <h2>Raw event tail</h2>
+        <label class="toggle">
+          <input type="checkbox" id="follow-log" checked />
+          follow
+        </label>
+      </div>
+      <div class="log-tail" id="log-tail" role="log" aria-live="off"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

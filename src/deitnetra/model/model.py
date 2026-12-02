@@ -11,9 +11,9 @@ import torch.nn as nn
 from .context import BidirectionalContext
 from .decoder import AutoregressiveDecoder, generate_padding_mask, generate_square_subsequent_mask
 from .encoder import NativeResEncoder
-from .patchify import PatchTokenizer, choose_downsample_factor, token_grid
+from .patchify import PatchTokenizer
 from .pos import PositionalEmbed2D
-from .layerscale import LayerScale, wrap_residual_layers, gamma_summary
+from .layerscale import wrap_residual_layers
 
 
 class DeiTNetraOCR(nn.Module):
@@ -159,23 +159,8 @@ class DeiTNetraOCR(nn.Module):
         """
         memory, mem_mask = self.encode_batch(images)
         
-        # Encoder-token dropout
-        drop_p = float(getattr(self, "token_dropout", 0.0) or 0.0)
-        if self.training and drop_p > 0.0:
-            real = ~mem_mask
-            rand = torch.rand(mem_mask.shape, device=mem_mask.device)
-            drop = (rand < drop_p) & real
-            mem_mask = mem_mask | drop
-        
         tgt_in = labels[:, :-1] if tgt_in_override is None else tgt_in_override
         tgt_out = labels[:, 1:]
-        
-        # Decoder-input token dropout
-        drop_in = float(getattr(self, "input_token_dropout", 0.0) or 0.0)
-        if self.training and drop_in > 0.0:
-            keep = (tgt_in != self.config.pad_id) & (tgt_in != self.config.sos_id) & (tgt_in != self.config.eos_id)
-            hit = (torch.rand(tgt_in.shape, device=tgt_in.device) < drop_in) & keep
-            tgt_in = tgt_in.masked_fill(hit, self.config.unk_id)
         
         tgt_mask = None
         if label_lengths is not None:

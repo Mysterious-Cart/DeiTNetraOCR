@@ -5,9 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +14,6 @@ import torch.nn.functional as F
 from PIL import Image
 
 from ..cli.tokenizer import SimpleTokenizer
-from ..paths import resolve_path
 
 
 def load_and_resize(path: str | Path, img_height: int = 48) -> torch.Tensor:

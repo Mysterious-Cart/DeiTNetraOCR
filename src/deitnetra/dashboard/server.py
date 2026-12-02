@@ -1,0 +1,386 @@
+"""Stdlib-only HTTP server serving a live training dashboard.
+
+Routes
+------
+``GET /``                 self-contained ``static/index.html``
+``GET /static/<file>``    ``app.js`` / ``style.css`` and friends
+``GET /api/state``        ``{"events": [...], "files": [...]}`` snapshot
+``GET /events``           Server-Sent Events tail of ``logs/events.jsonl``
+``GET /artifacts/<rel>``  files under the run directory only
+
+The SSE route accepts a byte offset via ``?offset=`` or the
+``Last-Event-ID`` header, polls the log every 0.2 s and sends a comment
+heartbeat every 15 s.  Every response is flushed so the browser sees events
+immediately; disconnects are swallowed and the handler exits cleanly.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_EVENTS_POLL_SECONDS = 0.2
+_HEARTBEAT_SECONDS = 15.0
+
+_MIME_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".log": "text/plain; charset=utf-8",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+    ".npy": "application/octet-stream",
+    ".pth": "application/octet-stream",
+}
+
+
+def _mime_for(path: Path) -> str:
+    return _MIME_TYPES.get(path.suffix.lower(), "application/octet-stream")
+
+
+def _read_events(path: Path) -> list[dict]:
+    """Parse ``events.jsonl``; skip blank, partial and malformed lines."""
+    events: list[dict] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(item, dict):
+                    events.append(item)
+    except OSError:
+        return events
+    return events
+
+
+def _attention_files(run_dir: Path) -> list[str]:
+    """Relative POSIX paths of every ``attention/**/*.png`` under a run."""
+    root = run_dir / "attention"
+    if not root.is_dir():
+        return []
+    base = run_dir.resolve()
+    files: list[str] = []
+    try:
+        for candidate in root.rglob("*.png"):
+            if not candidate.is_file():
+                continue
+            try:
+                relative = candidate.resolve().relative_to(base)
+            except (OSError, ValueError):
+                continue
+            files.append(relative.as_posix())
+    except OSError:
+        return sorted(files)
+    return sorted(files)
+
+
+def _parse_offset(query: str, last_event_id: str | None) -> int:
+    """Resolve the starting byte offset from the query or SSE header."""
+    raw = parse_qs(query).get("offset", [None])[0]
+    if raw in (None, ""):
+        raw = last_event_id
+    if raw in (None, ""):
+        return 0
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+class DashboardServer:
+    """Serve one training run directory over a local HTTP server."""
+
+    def __init__(self, run_dir: str | Path, host: str = "127.0.0.1", port: int = 8765) -> None:
+        self.run_dir = Path(run_dir).expanduser().resolve()
+        self.host = host
+        self.port = int(port)
+        self._httpd: _DashboardHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+
+    @property
+    def url(self) -> str:
+        """Base URL of the running (or last bound) server, always ending in ``/``."""
+        host = self.host
+        if host in ("", "0.0.0.0", "::"):
+            host = "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = self.port
+        if self._httpd is not None:
+            port = int(self._httpd.server_address[1])
+        return f"http://{host}:{port}/"
+
+    def start(self, background: bool = True) -> str:
+        """Bind and start serving; returns the base URL.
+
+        With ``background=False`` the call blocks (serving in the calling
+        thread) until :meth:`stop` is invoked, then returns the URL.
+        """
+        with self._lock:
+            if self._httpd is None:
+                self._stop_event.clear()
+                httpd = _DashboardHTTPServer((self.host, self.port), _DashboardHandler)
+                httpd.run_dir = self.run_dir
+                httpd.stop_event = self._stop_event
+                httpd.daemon_threads = True
+                self._httpd = httpd
+                self.port = int(httpd.server_address[1])
+                thread = threading.Thread(
+                    target=httpd.serve_forever,
+                    kwargs={"poll_interval": 0.1},
+                    name="deitnetra-dashboard",
+                    daemon=True,
+                )
+                self._thread = thread
+                thread.start()
+        if not background:
+            thread = self._thread
+            if thread is not None:
+                thread.join()
+        return self.url
+
+    def stop(self) -> None:
+        """Stop serving and release the port.  Safe to call more than once."""
+        with self._lock:
+            httpd = self._httpd
+            thread = self._thread
+            self._httpd = None
+            self._thread = None
+            self._stop_event.set()
+
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            except Exception:  # pragma: no cover - shutdown is best effort
+                pass
+            try:
+                httpd.server_close()
+            except Exception:  # pragma: no cover - close is best effort
+                pass
+        if (
+            thread is not None
+            and thread is not threading.current_thread()
+            and thread.is_alive()
+        ):
+            thread.join(timeout=5.0)
+
+
+class _DashboardHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    run_dir: Path
+    stop_event: threading.Event
+
+    def handle_error(self, request, client_address) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
+class _DashboardHandler(BaseHTTPRequestHandler):
+    server_version = "DeiTNetraDashboard/1.0"
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: A003 - stdlib signature
+        """Keep request logging quiet; runs should read stdout, not this."""
+        return
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib signature
+        try:
+            self._route()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
+    # -- routing ---------------------------------------------------------
+
+    def _route(self) -> None:
+        parts = urlsplit(self.path)
+        path = parts.path
+
+        if path in ("/", "/index.html"):
+            self._serve_static("index.html")
+        elif path.startswith("/static/"):
+            self._serve_static(unquote(path[len("/static/"):]))
+        elif path == "/api/state":
+            self._serve_state()
+        elif path == "/events":
+            self._serve_events(parts.query)
+        elif path.startswith("/artifacts/"):
+            self._serve_artifact(unquote(path[len("/artifacts/"):]))
+        elif path == "/favicon.ico":
+            self._respond(204, b"", "text/plain; charset=utf-8")
+        else:
+            self._respond(404, b"Not found\n", "text/plain; charset=utf-8")
+
+    # -- responses -------------------------------------------------------
+
+    def _respond(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+            self.wfile.flush()
+
+    def _respond_json(self, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._respond(200, body, "application/json; charset=utf-8")
+
+    @staticmethod
+    def _safe_join(base: Path, relative: str) -> Path | None:
+        """Resolve ``relative`` under ``base``, rejecting escapes and absolutes."""
+        if relative in ("", ".", "/"):
+            return None
+        try:
+            base_resolved = base.resolve()
+            candidate = (base_resolved / relative).resolve()
+        except (OSError, ValueError):
+            return None
+        if candidate == base_resolved:
+            return None
+        try:
+            if not candidate.is_relative_to(base_resolved):
+                return None
+        except (OSError, ValueError):
+            return None
+        return candidate
+
+    def _serve_bytes(self, candidate: Path) -> None:
+        try:
+            body = candidate.read_bytes()
+        except OSError:
+            self._respond(404, b"Not found\n", "text/plain; charset=utf-8")
+            return
+        self._respond(200, body, _mime_for(candidate))
+
+    def _serve_static(self, relative: str) -> None:
+        candidate = self._safe_join(_STATIC_DIR, relative)
+        if candidate is None or not candidate.is_file():
+            self._respond(404, b"Not found\n", "text/plain; charset=utf-8")
+            return
+        self._serve_bytes(candidate)
+
+    def _serve_artifact(self, relative: str) -> None:
+        candidate = self._safe_join(self.server.run_dir, relative)  # type: ignore[attr-defined]
+        if candidate is None or not candidate.is_file():
+            self._respond(404, b"Not found\n", "text/plain; charset=utf-8")
+            return
+        self._serve_bytes(candidate)
+
+    def _serve_state(self) -> None:
+        run_dir: Path = self.server.run_dir  # type: ignore[attr-defined]
+        payload = {
+            "events": _read_events(run_dir / "logs" / "events.jsonl"),
+            "files": _attention_files(run_dir),
+        }
+        self._respond_json(payload)
+
+    # -- Server-Sent Events ----------------------------------------------
+
+    def _serve_events(self, query: str) -> None:
+        offset = _parse_offset(query, self.headers.get("Last-Event-ID"))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+
+        run_dir: Path = self.server.run_dir  # type: ignore[attr-defined]
+        stop_event: threading.Event = self.server.stop_event  # type: ignore[attr-defined]
+        events_path = run_dir / "logs" / "events.jsonl"
+
+        handle = None
+        buffer = b""
+        consumed = 0
+        last_beat = time.monotonic()
+
+        try:
+            while not stop_event.is_set():
+                if handle is None:
+                    try:
+                        handle = open(events_path, "rb")
+                        handle.seek(offset)
+                    except OSError:
+                        handle = None
+
+                chunk = b""
+                if handle is not None:
+                    try:
+                        chunk = handle.read(65536)
+                    except OSError:
+                        try:
+                            handle.close()
+                        except OSError:
+                            pass
+                        handle = None
+                        chunk = b""
+
+                if chunk:
+                    buffer += chunk
+                    wrote = False
+                    while True:
+                        newline = buffer.find(b"\n")
+                        if newline < 0:
+                            break
+                        line = buffer[:newline]
+                        buffer = buffer[newline + 1:]
+                        consumed += newline + 1
+                        line = line.rstrip(b"\r")
+                        if not line:
+                            continue
+                        self.wfile.write(
+                            b"id: %d\ndata: " % (offset + consumed) + line + b"\n\n"
+                        )
+                        wrote = True
+                    if wrote:
+                        self.wfile.flush()
+                        last_beat = time.monotonic()
+                    continue
+
+                now = time.monotonic()
+                if now - last_beat >= _HEARTBEAT_SECONDS:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    last_beat = now
+                stop_event.wait(_EVENTS_POLL_SECONDS)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError, ValueError):
+            pass
+        finally:
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass

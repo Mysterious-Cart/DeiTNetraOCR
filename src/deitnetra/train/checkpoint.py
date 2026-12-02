@@ -3,13 +3,103 @@
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from ..config import Config
 from ..model.layerscale import remap_for_model
+
+# Model fields whose value must match for a resume to be meaningful.
+_RESUME_FIELDS = (
+    "vocab_size", "d_model", "nhead", "num_encoder_layers", "num_decoder_layers",
+    "dim_feedforward", "patch_size", "in_channels", "max_tokens_per_line",
+    "max_factor", "enc_d_model", "enc_layers", "mem_proj", "use_bilstm",
+    "bilstm_layers", "qk_norm", "layer_scale_init",
+)
+
+
+def _numpy_rng_state() -> dict[str, Any]:
+    name, keys, pos, has_gauss, cached = np.random.get_state()
+    return {
+        "name": name,
+        "keys": keys.tolist(),
+        "pos": int(pos),
+        "has_gauss": int(has_gauss),
+        "cached_gaussian": float(cached),
+    }
+
+
+def _set_numpy_rng_state(state: dict[str, Any]) -> None:
+    np.random.set_state((
+        state["name"],
+        np.array(state["keys"], dtype=np.uint32),
+        int(state["pos"]),
+        int(state["has_gauss"]),
+        float(state["cached_gaussian"]),
+    ))
+
+
+def capture_rng_state() -> dict[str, Any]:
+    """Capture Python, NumPy, Torch, and (if present) CUDA RNG state."""
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": _numpy_rng_state(),
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def restore_rng_state(state: dict[str, Any] | None) -> None:
+    """Restore RNG state produced by :func:`capture_rng_state`."""
+    if not state:
+        return
+    if "python" in state:
+        random.setstate(tuple(state["python"]))
+    if "numpy" in state:
+        _set_numpy_rng_state(state["numpy"])
+    if "torch" in state:
+        torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def resolve_resume_path(out_dir: str | Path, resume: str | None) -> Path | None:
+    """Resolve ``--resume`` to a checkpoint path.
+
+    ``None`` means a fresh run; ``auto`` selects ``<out_dir>/last.pth`` and
+    raises when it is missing. A relative custom path resolves under ``out_dir``.
+    """
+    if resume is None or str(resume).strip().lower() in ("", "none"):
+        return None
+    out_dir = Path(out_dir)
+    if str(resume).strip().lower() == "auto":
+        path = out_dir / "last.pth"
+        if not path.exists():
+            raise SystemExit(f"--resume auto: no checkpoint at {path}")
+        return path
+    path = Path(resume)
+    return path if path.is_absolute() else out_dir / path
+
+
+def validate_resume_config(model: Any, saved_config: dict[str, Any]) -> None:
+    """Raise when the checkpoint's model shape differs from this model."""
+    saved = saved_config.get("model", {}) if isinstance(saved_config, dict) else {}
+    current = getattr(model, "config", None)
+    current = getattr(current, "__dict__", {})
+    mismatched = {
+        key: (saved[key], current.get(key))
+        for key in _RESUME_FIELDS
+        if key in saved and saved[key] != current.get(key)
+    }
+    if mismatched:
+        details = ", ".join(f"{k}: ckpt={v[0]!r} model={v[1]!r}" for k, v in mismatched.items())
+        raise SystemExit(f"resume config mismatch ({details})")
 
 
 def save_checkpoint(
@@ -20,24 +110,29 @@ def save_checkpoint(
     loss: float,
     optimizer: torch.optim.Optimizer | None = None,
     is_best: bool = False,
+    best_cer: float | None = None,
+    global_step: int = 0,
+    rng_state: dict[str, Any] | None = None,
 ) -> None:
-    """Save a training checkpoint.
-    
+    """Save a training checkpoint with resume metadata.
+
     Args:
         path: Path to save checkpoint.
         model: Model to save.
         config: Configuration.
-        epoch: Current epoch.
+        epoch: Zero-based epoch.
         loss: Current loss/metric.
         optimizer: Optimizer state.
         is_best: Whether this is the best checkpoint.
+        best_cer: Best dev CER so far (defaults to ``loss``).
+        global_step: Optimizer steps completed.
+        rng_state: Pre-captured RNG state; captured lazily when omitted.
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    
-    # Handle torch.compile wrapper
+
     model = getattr(model, "_orig_mod", model)
-    
+
     checkpoint = {
         "model_state_dict": model.state_dict(),
         "config": {
@@ -49,23 +144,25 @@ def save_checkpoint(
         "epoch": epoch,
         "loss": loss,
         "is_best": is_best,
+        "best_cer": loss if best_cer is None else best_cer,
+        "global_step": int(global_step),
+        "rng_state": capture_rng_state() if rng_state is None else rng_state,
     }
-    
+
     if optimizer is not None:
         checkpoint["optimizer_state_dict"] = optimizer.state_dict()
-    
+
     torch.save(checkpoint, path)
-    
-    # Also save a JSON summary with metadata
+
     summary = {
         "epoch": epoch,
         "loss": loss,
         "is_best": is_best,
+        "best_cer": checkpoint["best_cer"],
+        "global_step": checkpoint["global_step"],
         "path": str(path),
     }
-    
-    summary_path = path.with_suffix(".json")
-    with open(summary_path, "w", encoding="utf-8") as f:
+    with open(path.with_suffix(".json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
 
@@ -75,69 +172,48 @@ def load_checkpoint(
     optimizer: torch.optim.Optimizer | None = None,
     device: torch.device | str = "cpu",
 ) -> dict[str, Any]:
-    """Load a training checkpoint.
-    
-    Args:
-        path: Path to checkpoint.
-        model: Model to load state into.
-        optimizer: Optimizer to load state into.
-        device: Device to load on.
-        
-    Returns:
-        Checkpoint metadata.
-    """
+    """Load a checkpoint into ``model`` (and optionally ``optimizer``)."""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {path}")
-    
+
     try:
         checkpoint = torch.load(path, map_location=device, weights_only=True)
     except TypeError:
-        # Older torch versions do not accept weights_only.
         checkpoint = torch.load(path, map_location=device, weights_only=False)
-    
-    # Load model state
+
     model_state = checkpoint.get("model_state_dict", checkpoint)
-    
-    # Fix for LayerScale warm-start seeding bug
+
     own = model.state_dict()
     own_legacy = dict(own)
-    for _k, _v in own.items():
-        if ".layer." in _k:
-            own_legacy.setdefault(_k.replace(".layer.", "."), _v)
-    
-    # Remap keys if needed
+    for key, value in own.items():
+        if ".layer." in key:
+            own_legacy.setdefault(key.replace(".layer.", "."), value)
+
     model_state = remap_for_model(model, model_state)
-    
-    # Filter to only matching keys
-    filtered_state = {}
-    for key, value in model_state.items():
-        if key in own and tuple(value.shape) == tuple(own[key].shape):
-            filtered_state[key] = value
-    
-    # Log seeding statistics
+    filtered_state = {
+        key: value
+        for key, value in model_state.items()
+        if key in own and tuple(value.shape) == tuple(own[key].shape)
+    }
+
     n_params = sum(v.numel() for v in filtered_state.values())
     print(f"  checkpoint seeded {len(filtered_state)} tensors, {n_params:,} params")
-    
-    try:
-        model.load_state_dict(filtered_state, strict=False)
-    except RuntimeError as e:
-        # Try loading with _orig_mod prefix (torch.compile)
-        if "model" in checkpoint:
-            model.load_state_dict(filtered_state, strict=False)
-        else:
-            raise e
-    
-    # Load optimizer state if available
+
+    model.load_state_dict(filtered_state, strict=False)
+
     if optimizer is not None and "optimizer_state_dict" in checkpoint:
         try:
             optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         except RuntimeError:
             print("Warning: Could not load optimizer state")
-    
+
     return {
         "epoch": checkpoint.get("epoch", 0),
         "loss": checkpoint.get("loss", float("inf")),
         "is_best": checkpoint.get("is_best", False),
+        "best_cer": checkpoint.get("best_cer", checkpoint.get("loss", float("inf"))),
+        "global_step": checkpoint.get("global_step", 0),
+        "rng_state": checkpoint.get("rng_state"),
         "config": checkpoint.get("config", {}),
     }

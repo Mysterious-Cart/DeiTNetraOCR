@@ -237,4 +237,24 @@ Clusters (KCC), Latin/digits per character. `decode` applies Netra's
 `clean_text` by default; pass `clean=False` for raw output. Do not edit the
 vocab — the ids must match the warm-started Netra decoder.
 
+## Live dashboard, checkpoints, and resume
+
+Every epoch writes `epoch_XXXX.pth` plus `last.pth`/`best.pth`, a structured
+`logs/events.jsonl`, a human `logs/train.log`, and (by default) attention
+heatmaps/overlays under `attention/`.
+
+```bash
+# Resume the last checkpoint in the run directory
+python -m deitnetra.cli.train ... --resume auto
+
+# The dashboard starts automatically at http://127.0.0.1:8765/
+# Disable it for CI/headless runs:
+python -m deitnetra.cli.train ... --no-dashboard
+# Or serve an existing run separately:
+deitnetra dashboard --run-dir artifacts/run
+```
+
+`--no-diagnostics` skips attention/encoder capture; `--diag-samples N` controls
+how many dev lines are rendered per epoch.
+
 The KD teacher is still not wired into the CLI, although `distill/` exists and is ported.
