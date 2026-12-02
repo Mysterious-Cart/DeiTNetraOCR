@@ -12,6 +12,7 @@ venv/
 # Runtime artifacts
 artifacts/
 logs/
+data/overfit500/
 
 # Superpowers scratch
 .superpowers/
