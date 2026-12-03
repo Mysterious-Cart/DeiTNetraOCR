@@ -40,7 +40,7 @@ class NativeResEncoder(nn.Module):
         self.head_dim = d_model // nhead
         self.num_layers = num_layers
         
-        layer = nn.TransformerEncoderLayer(
+        layer_kwargs = dict(
             d_model=d_model,
             nhead=nhead,
             dim_feedforward=dim_feedforward,
@@ -49,7 +49,20 @@ class NativeResEncoder(nn.Module):
             batch_first=True,
             norm_first=norm_first,
         )
-        self.layers = nn.TransformerEncoder(layer, num_layers=num_layers, enable_nested_tensor=False)
+        self.layers = nn.TransformerEncoder(
+            nn.TransformerEncoderLayer(**layer_kwargs),
+            num_layers=num_layers,
+            enable_nested_tensor=False,
+        )
+        # ``nn.TransformerEncoder`` deep-copies its template layer, so every block
+        # would otherwise start with byte-identical weights: a 6-deep stack that
+        # computes the same function six times until gradients break the tie. ViT
+        # and DeiT initialise each block independently, so build them one by one.
+        # This only changes values, not the module layout, so checkpoint keys and
+        # resume compatibility are unaffected.
+        self.layers.layers = nn.ModuleList(
+            nn.TransformerEncoderLayer(**layer_kwargs) for _ in range(num_layers)
+        )
         self.final_norm = nn.LayerNorm(d_model)
     
     def forward(

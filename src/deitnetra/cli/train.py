@@ -804,8 +804,14 @@ def main() -> int:
                             parts.append(f"{key}={gate_stats[key]:.4f}")
                     if "memory_tokens" in gate_stats:
                         parts.append(f"tokens={int(gate_stats['memory_tokens'])}")
-                    if "gamma_mean" in gate_stats:
-                        parts.append(f"gamma_mean={gate_stats['gamma_mean']:.4f}")
+                    if "gamma_encoder_mean" in gate_stats:
+                        parts.append(
+                            f"gamma_enc={gate_stats['gamma_encoder_mean']:.4f}"
+                        )
+                    if "gamma_decoder_mean" in gate_stats:
+                        parts.append(
+                            f"gamma_dec={gate_stats['gamma_decoder_mean']:.4f}"
+                        )
                     run_log.log(f"  gate: {', '.join(parts)}")
             except Exception as exc:
                 run_log.event("error", message=str(exc), where="gate")

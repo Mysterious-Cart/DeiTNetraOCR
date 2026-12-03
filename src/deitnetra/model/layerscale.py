@@ -110,16 +110,30 @@ def remap_for_model(model, state_dict: dict) -> dict:
 
 
 def gamma_summary(model) -> dict[str, float]:
-    """Mean/max gain across every LayerScale in the model, for progress logging."""
-    means, maxes = [], []
-    for m in model.modules():
-        if isinstance(m, LayerScale):
-            means.append(float(m.gamma.detach().mean()))
-            maxes.append(float(m.gamma.detach().max()))
-    if not means:
+    """Mean/max gain across every LayerScale in the model, for progress logging.
+
+    Encoder and decoder gains are reported separately: the staged curriculum
+    trains the decoder while the encoder is still frozen, so a single blended
+    mean rose (0.01 -> 0.40) while every encoder gain sat untouched at 0.01 and
+    made the frozen encoder look like it was strengthening.
+    """
+    per_kind: dict[str, list[float]] = {"encoder": [], "decoder": []}
+    maxes = []
+    for name, module in model.named_modules():
+        if isinstance(module, LayerScale):
+            value = float(module.gamma.detach().mean())
+            maxes.append(float(module.gamma.detach().max()))
+            kind = "decoder" if name.startswith("decoder") else "encoder"
+            per_kind[kind].append(value)
+    values = per_kind["encoder"] + per_kind["decoder"]
+    if not values:
         return {}
-    return {
-        "gamma_mean": sum(means) / len(means),
+    summary = {
+        "gamma_mean": sum(values) / len(values),
         "gamma_max": max(maxes),
-        "n_layerscaled": float(len(means)),
+        "n_layerscaled": float(len(values)),
     }
+    for kind, gains in per_kind.items():
+        if gains:
+            summary[f"gamma_{kind}_mean"] = sum(gains) / len(gains)
+    return summary
